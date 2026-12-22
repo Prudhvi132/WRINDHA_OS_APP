@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../features/milky/milky_chat_screen.dart';
 import '../theme/app_theme.dart';
 import 'home_screen.dart';
 import 'todo_screen.dart';
@@ -34,6 +35,18 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       body: IndexedStack(
         index: _currentIndex,
         children: pages,
+      ),
+      floatingActionButton: FloatingActionButton(
+        heroTag: 'milky_assistant_fab',
+        tooltip: 'Ask Milky',
+        backgroundColor: AppTheme.primaryAccent,
+        foregroundColor: Colors.white,
+        onPressed: () {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const MilkyChatScreen()),
+          );
+        },
+        child: const Icon(Icons.auto_awesome),
       ),
       bottomNavigationBar: Container(
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
