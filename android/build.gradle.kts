@@ -17,6 +17,15 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
+    if (project.name != "app") {
+        project.plugins.withId("com.android.library") {
+            val flutterExt = project(":app").extensions.findByName("flutter")
+            val androidExt = project.extensions.findByName("android") as? org.gradle.api.plugins.ExtensionAware
+            if (flutterExt != null && androidExt != null && androidExt.extensions.findByName("flutter") == null) {
+                androidExt.extensions.add("flutter", flutterExt)
+            }
+        }
+    }
 }
 
 tasks.register<Delete>("clean") {
