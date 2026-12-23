@@ -1,6 +1,6 @@
 import 'package:flutter/foundation.dart';
-import 'milky_intent_registry.dart';
 import 'milky_models.dart';
+import 'milky_nlu.dart';
 import 'milky_rule_engine.dart';
 import 'milky_voice_service.dart';
 
@@ -77,7 +77,7 @@ class MilkyController extends ChangeNotifier {
     String rawText, {
     bool fromVoice = false,
   }) async {
-    final sanitized = MilkyIntentRegistry.sanitizeInput(rawText);
+    final sanitized = MilkyNlu.sanitizeInput(rawText);
     if (sanitized.isEmpty) {
       if (fromVoice) {
         _voiceError = "I didn't hear anything. Please tap the mic and try again.";

@@ -1,82 +1,18 @@
+import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../../config/subscription_config.dart';
+import '../../models/analytics_models.dart';
 import '../../models/models.dart';
-import '../../providers/app_provider.dart';
-import 'milky_intent_registry.dart';
+import 'milky_capability_registry.dart';
 import 'milky_models.dart';
+import 'milky_nlu.dart';
+import 'milky_screen_registry.dart';
+import 'milky_workspace.dart';
 
-/// Abstraction over WrindhaOS state so MilkyRuleEngine uses real AppProvider
-/// data in production and remains cleanly testable in unit tests.
-abstract class MilkyWorkspace {
-  bool get isLoggedIn;
-  String get userName;
-  int get focusScore;
-  int get activeStreak;
-  List<Task> get tasks;
-  List<Habit> get habits;
-  List<CalendarEvent> get calendarEvents;
-  List<StudySubject> get subjects;
-  List<CareerRoadmapNode> get careerNodes;
+export 'milky_workspace.dart';
 
-  void addTask(String title, String category, String dueDateLabel, {int priority = 1});
-  void toggleTaskCompletion(String taskId);
-  Future<void> deleteTask(String taskId);
-  void toggleHabit(String id);
-}
-
-/// Production adapter backed by WrindhaOS [AppProvider].
-class AppProviderMilkyWorkspace implements MilkyWorkspace {
-  final AppProvider _provider;
-
-  AppProviderMilkyWorkspace(this._provider);
-
-  @override
-  bool get isLoggedIn => _provider.isLoggedIn;
-
-  @override
-  String get userName => _provider.user.name;
-
-  @override
-  int get focusScore => _provider.user.focusScore;
-
-  @override
-  int get activeStreak => _provider.user.activeStreak;
-
-  @override
-  List<Task> get tasks => _provider.tasks;
-
-  @override
-  List<Habit> get habits => _provider.habits;
-
-  @override
-  List<CalendarEvent> get calendarEvents => _provider.calendarEvents;
-
-  @override
-  List<StudySubject> get subjects => _provider.subjects;
-
-  @override
-  List<CareerRoadmapNode> get careerNodes => _provider.careerNodes;
-
-  @override
-  void addTask(String title, String category, String dueDateLabel, {int priority = 1}) {
-    _provider.addTask(title, category, dueDateLabel, priority: priority);
-  }
-
-  @override
-  void toggleTaskCompletion(String taskId) {
-    _provider.toggleTaskCompletion(taskId);
-  }
-
-  @override
-  Future<void> deleteTask(String taskId) => _provider.deleteTask(taskId);
-
-  @override
-  void toggleHabit(String id) {
-    _provider.toggleHabit(id);
-  }
-}
-
-/// Milky's unified, deterministic rule-based intelligence engine.
-/// Both text and voice inputs pass through [processInput].
+/// Milky's unified, context-aware rule-based intelligence engine.
+/// Both typed text and recognized speech pass through [processInput].
 class MilkyRuleEngine {
   final MilkyWorkspace workspace;
   int _msgSeq = 0;
@@ -90,337 +26,805 @@ class MilkyRuleEngine {
     DateTime? now,
   }) async {
     final clock = now ?? DateTime.now();
-    final sanitized = MilkyIntentRegistry.sanitizeInput(rawInput);
+    final sanitized = MilkyNlu.sanitizeInput(rawInput);
 
     if (sanitized.isEmpty) {
       return _result(
-        text: "I didn't catch that. Type or say a command like \"Show today's tasks\" or \"Create a task\".",
+        text: "I didn't catch that. Type or say a command like \"Show today's tasks\" or \"How is my day going?\".",
         intentId: MilkyIntentId.generalHelp,
         category: MilkyCategory.general,
         nextContext: currentContext,
-        chips: const ["Show today's tasks", 'Create a task', 'Plan my day'],
+        chips: const ["Show today's tasks", 'How is my day going?', 'Help'],
         fromVoice: fromVoice,
         now: clock,
       );
     }
 
-    final normalized = MilkyIntentRegistry.normalize(sanitized);
+    final normalized = MilkyNlu.normalize(sanitized);
 
-    // Expire stale multi-turn context after 5 minutes of inactivity.
+    // Expire stale multi-turn / follow-up context after 5 minutes.
     final activeContext = (currentContext != null &&
             clock.difference(currentContext.updatedAt).inMinutes < 5)
         ? currentContext
         : null;
 
-    // 1. Handle active multi-turn context (confirmation or slot filling).
-    if (activeContext != null) {
-      if (MilkyIntentRegistry.isNegative(normalized)) {
+    // 1. Active confirmation or slot-filling context takes precedence.
+    if (activeContext != null &&
+        (activeContext.awaitingConfirmation || activeContext.awaitingSlot != null)) {
+      if (MilkyNlu.isNegative(normalized)) {
         return _result(
           text: 'Okay, I cancelled that. No changes were made.',
           intentId: activeContext.pendingIntent,
           category: MilkyCategory.productivity,
           nextContext: null,
-          chips: const ["Show today's tasks", 'Show my habits', 'Help'],
+          chips: const ["Show today's tasks", 'How is my day going?', 'Help'],
           fromVoice: fromVoice,
           now: clock,
         );
       }
-
       if (activeContext.awaitingConfirmation) {
-        return _handleConfirmation(
-          activeContext: activeContext,
-          normalized: normalized,
-          fromVoice: fromVoice,
-          now: clock,
-        );
+        return _handleConfirmation(activeContext, normalized, fromVoice: fromVoice, now: clock);
       }
-
-      if (activeContext.awaitingSlot != null) {
-        return _handleSlotResponse(
-          activeContext: activeContext,
-          sanitized: sanitized,
-          normalized: normalized,
-          fromVoice: fromVoice,
-          now: clock,
-        );
-      }
+      return _handleSlotResponse(activeContext, sanitized, normalized, fromVoice: fromVoice, now: clock);
     }
 
-    // 2. Fresh intent classification via priority-ordered registry.
-    final intentId = MilkyIntentRegistry.detectIntent(normalized);
+    // 2. Context-aware follow-up resolution (e.g., "Which ones are urgent?", "Mark the first one done").
+    if (activeContext != null && activeContext.lastModule != null) {
+      final followUp = _tryFollowUp(activeContext, normalized, fromVoice: fromVoice, now: clock);
+      if (followUp != null) return followUp;
+    }
 
-    // Enforce authentication for Category A (productivity) intents.
-    if (_requiresAuth(intentId) && !workspace.isLoggedIn) {
+    // 3. Centralized Capability Registry lookup.
+    final capability = MilkyCapabilityRegistry.detectCapability(normalized);
+    if (capability == null) {
       return _result(
-        text: 'Please sign in to your WrindhaOS account first so I can safely access your personal productivity data.',
-        intentId: intentId,
-        category: MilkyCategory.productivity,
-        nextContext: null,
+        text: "I'm not sure I understood that yet. You can ask me about tasks, habits, timetable, studies, focus sessions, expenses, journal notes, goals, analytics, or settings.",
+        intentId: MilkyIntentId.unknownIntent,
+        category: MilkyCategory.unsupported,
+        chips: const ['Help', 'How is my day going?', "Show today's tasks"],
         fromVoice: fromVoice,
         now: clock,
       );
     }
 
-    switch (intentId) {
-      case MilkyIntentId.greeting:
-        return _handleGreeting(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.smallTalk:
-        return _handleSmallTalk(normalized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.generalKnowledge:
-        return _handleGeneralKnowledge(normalized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.generalHelp:
-        return _handleGeneralHelp(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.createTask:
-        return _startCreateTask(sanitized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.showTasks:
-        return _handleShowTasks(normalized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.updateTask:
-        return _handleUpdateTask(sanitized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.deleteTask:
-        return _startDeleteTask(sanitized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.showHabits:
-        return _handleShowHabits(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.updateHabit:
-        return _handleUpdateHabit(sanitized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.showTimetable:
-        return _handleShowTimetable(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.showGoals:
-        return _handleShowGoals(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.showProgress:
-        return _handleShowProgress(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.focusAssistance:
+    // 4. Enforce authentication for all productivity modules.
+    if (capability.category == MilkyCategory.productivity && !workspace.isLoggedIn) {
+      return _result(
+        text: 'Please sign in to your WrindhaOS account first so I can safely access your personal productivity data.',
+        intentId: capability.intentId,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: clock,
+      );
+    }
+
+    // 5. Enforce WrindhaOS Pro / Free plan restrictions via FeatureAccessService rules.
+    if (capability.requiredFeature != null && !workspace.hasAccess(capability.requiredFeature!)) {
+      return _result(
+        text: '${capability.requiredFeature!.displayName} is a WrindhaOS Pro feature. Would you like to view WrindhaOS Plans?',
+        intentId: capability.intentId,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Plans', 'What is my plan?'],
+        fromVoice: fromVoice,
+        now: clock,
+      );
+    }
+
+    return _dispatchCapability(capability, sanitized, normalized, fromVoice: fromVoice, now: clock);
+  }
+
+  MilkyEngineResult? _tryFollowUp(
+    MilkyContext ctx,
+    String normalized, {
+    required bool fromVoice,
+    required DateTime now,
+  }) {
+    if (!workspace.isLoggedIn) return null;
+
+    if (ctx.lastModule == 'todo') {
+      if (RegExp(r'\b(which|show|filter).*(urgent|high[- ]priority|priority 1)\b').hasMatch(normalized)) {
+        final urgent = workspace.tasks.where((t) => !t.isCompleted && t.priority == 1).toList();
+        if (urgent.isEmpty) {
+          return _result(
+            text: 'None of your pending tasks are marked urgent right now.',
+            intentId: MilkyIntentId.showTasks,
+            category: MilkyCategory.productivity,
+            nextContext: _followUpContext(MilkyIntentId.showTasks, 'todo', const [], now),
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+        final lines = urgent.take(5).map((t) => '• ${t.title} (${t.dueDateLabel})').join('\n');
         return _result(
-          text: 'Opening Focus Centre for you. Stay calm and take it one session at a time.',
-          intentId: MilkyIntentId.focusAssistance,
+          text: 'You have ${urgent.length} urgent pending task(s):\n$lines',
+          intentId: MilkyIntentId.showTasks,
           category: MilkyCategory.productivity,
-          navigationTarget: MilkyNavigationTarget.focusCentre,
-          chips: const ["Show today's tasks", 'Plan my day'],
+          nextContext: _followUpContext(MilkyIntentId.showTasks, 'todo', urgent.map((t) => t.id).toList(), now),
+          chips: const ['Mark the first one done', 'Plan my day'],
           fromVoice: fromVoice,
-          now: clock,
+          now: now,
         );
-      case MilkyIntentId.openScreen:
-        return _handleOpenScreen(normalized, fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.dailyPlanning:
-        return _handleDailyPlanning(fromVoice: fromVoice, now: clock);
-      case MilkyIntentId.unsupportedRequest:
-        return _result(
-          text: "I can't access live internet data, news, YouTube, movies, or live weather right now. I'm focused on your WrindhaOS tasks, habits, timetable, goals, focus sessions, and study progress.",
-          intentId: MilkyIntentId.unsupportedRequest,
-          category: MilkyCategory.unsupported,
-          chips: const ["Show today's tasks", 'Plan my day', 'Help'],
-          fromVoice: fromVoice,
-          now: clock,
-        );
-      case MilkyIntentId.unknownIntent:
-        return _result(
-          text: "I'm not sure I understood that yet. You can ask me to create or show tasks, check habits, view your timetable, check progress, or open Focus Centre.",
-          intentId: MilkyIntentId.unknownIntent,
-          category: MilkyCategory.unsupported,
-          chips: const ['Help', "Show today's tasks", 'Show my habits'],
-          fromVoice: fromVoice,
-          now: clock,
-        );
+      }
+      final idx = MilkyNlu.extractOrdinalIndex(normalized);
+      if (idx != null && RegExp(r'\b(mark|complete|finish|done)\b').hasMatch(normalized)) {
+        if (idx < ctx.lastResultIds.length) {
+          final id = ctx.lastResultIds[idx];
+          final match = workspace.tasks.where((t) => t.id == id).firstOrNull;
+          if (match != null) {
+            if (!match.isCompleted) workspace.toggleTaskCompletion(match.id);
+            return _result(
+              text: 'Marked "${match.title}" as completed.',
+              intentId: MilkyIntentId.updateTask,
+              category: MilkyCategory.productivity,
+              nextContext: _followUpContext(MilkyIntentId.updateTask, 'todo', ctx.lastResultIds, now),
+              fromVoice: fromVoice,
+              now: now,
+            );
+          }
+        }
+      }
     }
+
+    if (ctx.lastModule == 'timetable' && RegExp(r'\btomorrow\b').hasMatch(normalized)) {
+      return _handleShowTimetable('tomorrow', fromVoice: fromVoice, now: now);
+    }
+
+    return null;
   }
 
-  bool _requiresAuth(MilkyIntentId id) {
-    switch (id) {
-      case MilkyIntentId.createTask:
-      case MilkyIntentId.showTasks:
-      case MilkyIntentId.updateTask:
-      case MilkyIntentId.deleteTask:
-      case MilkyIntentId.showHabits:
-      case MilkyIntentId.updateHabit:
-      case MilkyIntentId.showTimetable:
-      case MilkyIntentId.showGoals:
-      case MilkyIntentId.showProgress:
-      case MilkyIntentId.openScreen:
-      case MilkyIntentId.focusAssistance:
-      case MilkyIntentId.dailyPlanning:
-        return true;
-      case MilkyIntentId.greeting:
-      case MilkyIntentId.smallTalk:
-      case MilkyIntentId.generalKnowledge:
-      case MilkyIntentId.generalHelp:
-      case MilkyIntentId.unsupportedRequest:
-      case MilkyIntentId.unknownIntent:
-        return false;
-    }
-  }
-
-  Future<MilkyEngineResult> _handleConfirmation({
-    required MilkyContext activeContext,
-    required String normalized,
+  Future<MilkyEngineResult> _dispatchCapability(
+    MilkyCapabilityDefinition cap,
+    String sanitized,
+    String normalized, {
     required bool fromVoice,
     required DateTime now,
   }) async {
-    if (!MilkyIntentRegistry.isAffirmative(normalized)) {
+    switch (cap.intentId) {
+      case MilkyIntentId.unsupportedRequest:
+        return _result(
+          text: "I can't browse live internet news, YouTube videos, movie showtimes, or live weather. I'm built to help you run every module inside WrindhaOS.",
+          intentId: cap.intentId,
+          category: MilkyCategory.unsupported,
+          chips: const ['How is my day going?', "Show today's tasks", 'Help'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.unknownIntent:
+        return _result(
+          text: "I didn't quite catch that. Try asking about tasks, habits, timetable, studies, finance, analytics, or say \"Help\".",
+          intentId: cap.intentId,
+          category: MilkyCategory.unsupported,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.greeting:
+        final firstName = workspace.isLoggedIn && workspace.userName.trim().isNotEmpty
+            ? ' ${workspace.userName.trim().split(' ').first}'
+            : '';
+        return _result(
+          text: "Hi$firstName! I'm Milky, your WrindhaOS conversational control centre. How can I help you today?",
+          intentId: cap.intentId,
+          category: MilkyCategory.general,
+          chips: const ['How is my day going?', "Show today's tasks", 'Show my habits', 'Plan my day'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.smallTalk:
+        return _handleSmallTalk(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.generalKnowledge:
+        return _handleGeneralKnowledge(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.generalHelp:
+        return _handleGeneralHelp(fromVoice: fromVoice, now: now);
+
+      // Dashboard & Planning
+      case MilkyIntentId.dashboardSummary:
+        return _handleDashboardSummary(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.dailyPlanning:
+        return _handleDailyPlanning(fromVoice: fromVoice, now: now);
+
+      // To-Do
+      case MilkyIntentId.createTask:
+        return _startCreateTask(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.showTasks:
+        return _handleShowTasks(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateTask:
+        return _handleUpdateTask(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.deleteTask:
+        return _startDeleteTask(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.rescheduleOverdueTasks:
+        return _startConfirm(
+          intentId: MilkyIntentId.rescheduleOverdueTasks,
+          prompt: 'Would you like me to move all overdue tasks to Tomorrow?',
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Matrices
+      case MilkyIntentId.showMatrixTasks:
+        return _handleShowMatrixTasks(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createMatrixTask:
+        return _handleCreateMatrixTask(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateMatrixTask:
+      case MilkyIntentId.deleteMatrixTask:
+        return _result(
+          text: 'Opening Priority Matrix so you can review and manage quadrant items.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.priorityMatrix,
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Habits
+      case MilkyIntentId.showHabits:
+        return _handleShowHabits(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createHabit:
+        return _startCreateHabit(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateHabit:
+        return _handleUpdateHabit(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.editHabit:
+        return _result(
+          text: 'Opening Habits so you can edit schedule days and habit details.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.habits,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.pauseResumeHabit:
+        return _handlePauseResumeHabit(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.deleteHabit:
+        return _startDeleteHabit(sanitized, fromVoice: fromVoice, now: now);
+
+      // Studies
+      case MilkyIntentId.showStudies:
+        return _handleShowStudies(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createSubject:
+        return _startCreateSubject(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createStudyItem:
+        return _handleCreateStudyItem(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.toggleStudyItem:
+      case MilkyIntentId.createStudyUnit:
+      case MilkyIntentId.toggleStudyTopic:
+      case MilkyIntentId.deleteStudyEntity:
+        return _result(
+          text: 'Opening Studies & Syllabus Planner for you.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.studies,
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Timetable
+      case MilkyIntentId.showTimetable:
+        return _handleShowTimetable(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.findFreeTime:
+        return _handleFindFreeTime(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createScheduleEvent:
+        return _startCreateScheduleEvent(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateScheduleEvent:
+        return _result(
+          text: 'Opening Timetable so you can reschedule or edit that event.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.timetable,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteScheduleEvent:
+        return _startDeleteScheduleEvent(sanitized, fromVoice: fromVoice, now: now);
+
+      // Focus
+      case MilkyIntentId.focusAssistance:
+        return _result(
+          text: 'Opening Focus Centre for you. A 25-minute Pomodoro session is a great way to build momentum.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.focusCentre,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.logFocusSession:
+        return _handleLogFocusSession(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.showFocusStats:
+        return _result(
+          text: 'Your current Focus Score is ${workspace.focusScore} with an active streak of ${workspace.activeStreak} day(s).',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          chips: const ['Open Focus Centre', 'Start 25-minute focus session'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Finance
+      case MilkyIntentId.showFinanceSummary:
+        return _handleShowFinanceSummary(normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.addExpenseOrIncome:
+        return _startAddExpenseOrIncome(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.editMonthlyBudget:
+        return _startEditMonthlyBudget(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.deleteExpense:
+        return _startDeleteExpense(sanitized, fromVoice: fromVoice, now: now);
+
+      // Analytics
+      case MilkyIntentId.showAnalytics:
+        return _handleShowAnalytics(normalized, fromVoice: fromVoice, now: now);
+
+      // Journal
+      case MilkyIntentId.showJournalEntries:
+        return _handleShowJournal(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createJournalEntry:
+        return _startCreateJournal(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateJournalEntry:
+        return _result(
+          text: 'Opening Notes & Journal so you can edit your entry.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.notes,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteJournalEntry:
+        return _startDeleteJournal(sanitized, fromVoice: fromVoice, now: now);
+
+      // Goals & Career Roadmap
+      case MilkyIntentId.showGoalsAndRoadmap:
+        return _handleShowGoalsAndRoadmap(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.createCareerNode:
+        return _startCreateCareerNode(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.toggleCareerNode:
+        return _handleToggleCareerNode(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.deleteCareerNode:
+        return _startDeleteCareerNode(sanitized, fromVoice: fromVoice, now: now);
+
+      // Profile, Settings & Plans
+      case MilkyIntentId.showProfileAndSettings:
+        return _result(
+          text: 'Signed in as ${workspace.userName} (${workspace.userEmail.isEmpty ? "local session" : workspace.userEmail}). Plan: ${workspace.currentPlan.displayName}. Theme: ${workspace.isDarkMode ? "Dark" : "Light"}.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          chips: const ['Switch to dark mode', 'Open Profile', 'Sync my data'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.updateProfileName:
+        return _result(
+          text: 'Opening Profile & Settings to update your display name.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          navigationTarget: MilkyNavigationTarget.profile,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.toggleTheme:
+        final wantDark = normalized.contains('dark') ? true : (normalized.contains('light') ? false : null);
+        workspace.toggleTheme(wantDark);
+        return _result(
+          text: 'Switched WrindhaOS to ${workspace.isDarkMode ? "Dark" : "Light"} mode.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.showNotifications:
+        final notifs = workspace.notifications;
+        if (notifs.isEmpty) {
+          return _result(
+            text: 'You have no notifications right now.',
+            intentId: cap.intentId,
+            category: MilkyCategory.productivity,
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+        final lines = notifs.take(4).map((n) => '• ${n.title}: ${n.message}').join('\n');
+        return _result(
+          text: 'You have ${notifs.length} notification(s):\n$lines',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          chips: const ['Clear notifications'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.clearNotifications:
+        return _startConfirm(
+          intentId: MilkyIntentId.clearNotifications,
+          prompt: 'Are you sure you want to clear all notifications?',
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.syncCloudData:
+        await workspace.syncAllDataFromCloud();
+        return _result(
+          text: 'Your WrindhaOS data has been synced with the cloud.',
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.logoutRequest:
+        return _startConfirm(
+          intentId: MilkyIntentId.logoutRequest,
+          prompt: 'Are you sure you want to log out of WrindhaOS?',
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.showPlansAndSubscription:
+        final plan = workspace.currentPlan;
+        final planMsg = plan.isPro
+            ? 'You are currently on WrindhaOS Pro, with unlimited habits, unlimited subjects, Focus Centre, Finance, Journal, Goals, and Analytics unlocked.'
+            : 'You are on the Free Plan (up to ${workspace.getHabitLimit()} habits and ${workspace.getSubjectLimit()} subjects, plus To-Do & Timetable). WrindhaOS Pro unlocks Focus Centre, Analytics, Finance, Journal, Priority Matrix, and Career Roadmap.';
+        return _result(
+          text: planMsg,
+          intentId: cap.intentId,
+          category: MilkyCategory.productivity,
+          chips: const ['Open Plans', 'Open Payment History'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Centralized Navigation
+      case MilkyIntentId.openScreen:
+        return _handleOpenScreen(normalized, fromVoice: fromVoice, now: now);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Confirmation & Slot-Filling Engine
+  // ---------------------------------------------------------------------------
+  Future<MilkyEngineResult> _handleConfirmation(
+    MilkyContext ctx,
+    String normalized, {
+    required bool fromVoice,
+    required DateTime now,
+  }) async {
+    if (!MilkyNlu.isAffirmative(normalized)) {
       return _result(
         text: 'Please reply with "Yes" to confirm or "Cancel" to abort.',
-        intentId: activeContext.pendingIntent,
+        intentId: ctx.pendingIntent,
         category: MilkyCategory.productivity,
-        nextContext: activeContext.copyWith(updatedAt: now),
+        nextContext: ctx.copyWith(updatedAt: now),
         chips: const ['Yes', 'No'],
         fromVoice: fromVoice,
         now: now,
       );
     }
 
-    if (activeContext.pendingIntent == MilkyIntentId.createTask) {
-      final title = activeContext.slots['title'] ?? '';
-      final dueDate = activeContext.slots['dueDate'] ?? 'Today';
-      if (title.isEmpty) {
+    switch (ctx.pendingIntent) {
+      case MilkyIntentId.createTask:
+        final title = ctx.slots['title'] ?? '';
+        final dueDateLabel = ctx.slots['dueDate'] ?? 'Today';
+        final dueTime = ctx.slots['dueTime'];
+        final priority = int.tryParse(ctx.slots['priority'] ?? '1') ?? 1;
+        final parsed = ctx.slots['dueIso'] != null ? DateTime.tryParse(ctx.slots['dueIso']!) : null;
+        workspace.addTask(title, 'Personal Growth', dueDateLabel, priority: priority, dueDate: parsed, dueTime: dueTime);
         return _result(
-          text: 'Something went wrong — the task title was empty. Please try creating the task again.',
+          text: 'Your task "$title" for $dueDateLabel${dueTime != null ? " at $dueTime" : ""} has been created.',
           intentId: MilkyIntentId.createTask,
           category: MilkyCategory.productivity,
-          isError: true,
+          chips: const ["Show today's tasks", 'Plan my day'],
           fromVoice: fromVoice,
           now: now,
         );
-      }
-      workspace.addTask(title, 'Personal Growth', dueDate, priority: 1);
-      return _result(
-        text: 'Your task "$title" for $dueDate has been created successfully.',
-        intentId: MilkyIntentId.createTask,
-        category: MilkyCategory.productivity,
-        chips: const ["Show today's tasks", 'Plan my day'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    if (activeContext.pendingIntent == MilkyIntentId.deleteTask) {
-      final taskId = activeContext.slots['taskId'] ?? '';
-      final title = activeContext.slots['title'] ?? 'that task';
-      if (taskId.isEmpty) {
+      case MilkyIntentId.deleteTask:
+        final id = ctx.slots['id'] ?? '';
+        final title = ctx.slots['title'] ?? 'task';
+        await workspace.deleteTask(id);
         return _result(
-          text: 'I could not find the task ID to delete. Please try again.',
+          text: 'Task "$title" has been deleted.',
           intentId: MilkyIntentId.deleteTask,
           category: MilkyCategory.productivity,
-          isError: true,
           fromVoice: fromVoice,
           now: now,
         );
-      }
-      await workspace.deleteTask(taskId);
-      return _result(
-        text: 'Task "$title" has been deleted.',
-        intentId: MilkyIntentId.deleteTask,
-        category: MilkyCategory.productivity,
-        chips: const ["Show today's tasks"],
-        fromVoice: fromVoice,
-        now: now,
-      );
+      case MilkyIntentId.rescheduleOverdueTasks:
+        workspace.rescheduleOverdueTasksToTomorrow();
+        return _result(
+          text: 'All overdue tasks have been rescheduled to Tomorrow.',
+          intentId: MilkyIntentId.rescheduleOverdueTasks,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.createHabit:
+        final title = ctx.slots['title'] ?? '';
+        final freq = ctx.slots['frequency'] ?? 'DAILY';
+        workspace.addHabit(Habit(id: 'hab_${now.microsecondsSinceEpoch}', title: title, frequency: freq));
+        return _result(
+          text: 'Created your $freq habit "$title".',
+          intentId: MilkyIntentId.createHabit,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my habits'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteHabit:
+        await workspace.deleteHabit(ctx.slots['id'] ?? '');
+        return _result(
+          text: 'Habit "${ctx.slots['title']}" has been deleted.',
+          intentId: MilkyIntentId.deleteHabit,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.createSubject:
+        final name = ctx.slots['title'] ?? '';
+        workspace.addSubject(StudySubject(id: 'sub_${now.microsecondsSinceEpoch}', name: name));
+        return _result(
+          text: 'Added "$name" to your study subjects.',
+          intentId: MilkyIntentId.createSubject,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my studies'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.createScheduleEvent:
+        final title = ctx.slots['title'] ?? '';
+        final date = DateTime.tryParse(ctx.slots['dueIso'] ?? '') ?? now;
+        final hour = int.tryParse(ctx.slots['hour'] ?? '10') ?? 10;
+        final minute = int.tryParse(ctx.slots['minute'] ?? '0') ?? 0;
+        workspace.addCalendarEvent(
+          title,
+          '',
+          date,
+          TimeOfDay(hour: hour, minute: minute),
+          TimeOfDay(hour: (hour + 1) % 24, minute: minute),
+          'Workspace',
+          'Focus Session',
+        );
+        return _result(
+          text: 'Scheduled "$title" on your timetable.',
+          intentId: MilkyIntentId.createScheduleEvent,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my timetable'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteScheduleEvent:
+        await workspace.deleteCalendarEvent(ctx.slots['id'] ?? '');
+        return _result(
+          text: 'Removed "${ctx.slots['title']}" from your timetable.',
+          intentId: MilkyIntentId.deleteScheduleEvent,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.addExpenseOrIncome:
+        final amount = double.tryParse(ctx.slots['amount'] ?? '0') ?? 0;
+        final title = ctx.slots['title'] ?? 'Entry';
+        final category = ctx.slots['category'] ?? 'General';
+        final isIncome = ctx.slots['isIncome'] == 'true';
+        workspace.addExpense(title, category, amount, isIncome: isIncome);
+        return _result(
+          text: 'Recorded ${isIncome ? "income" : "expense"} of ₹${amount.toStringAsFixed(0)} for $title ($category).',
+          intentId: MilkyIntentId.addExpenseOrIncome,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my expenses'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.editMonthlyBudget:
+        final amount = double.tryParse(ctx.slots['amount'] ?? '0') ?? 0;
+        await workspace.editMonthlyBudget(amount);
+        return _result(
+          text: 'Updated your monthly budget to ₹${amount.toStringAsFixed(0)}.',
+          intentId: MilkyIntentId.editMonthlyBudget,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteExpense:
+        workspace.deleteExpense(ctx.slots['id'] ?? '');
+        return _result(
+          text: 'Deleted transaction "${ctx.slots['title']}".',
+          intentId: MilkyIntentId.deleteExpense,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteJournalEntry:
+        await workspace.deleteJournalEntry(ctx.slots['id'] ?? '');
+        return _result(
+          text: 'Deleted journal entry "${ctx.slots['title']}".',
+          intentId: MilkyIntentId.deleteJournalEntry,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.createCareerNode:
+        final title = ctx.slots['title'] ?? '';
+        final section = ctx.slots['section'] ?? 'GOAL';
+        final deadline = ctx.slots['dueDate'];
+        workspace.addCareerNode(
+          CareerRoadmapNode(
+            id: 'node_${now.microsecondsSinceEpoch}',
+            section: section,
+            title: title,
+            description: deadline != null ? 'Target: $deadline' : '',
+          ),
+        );
+        return _result(
+          text: 'Created your $section "$title"${deadline != null ? " (target: $deadline)" : ""}.',
+          intentId: MilkyIntentId.createCareerNode,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my goals'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.deleteCareerNode:
+        await workspace.deleteCareerNode(ctx.slots['id'] ?? '');
+        return _result(
+          text: 'Removed "${ctx.slots['title']}" from your goals/roadmap.',
+          intentId: MilkyIntentId.deleteCareerNode,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.clearNotifications:
+        workspace.clearAllNotifications();
+        return _result(
+          text: 'All notifications have been cleared.',
+          intentId: MilkyIntentId.clearNotifications,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.logoutRequest:
+        await workspace.logout();
+        return _result(
+          text: 'You have been logged out safely.',
+          intentId: MilkyIntentId.logoutRequest,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
+      default:
+        return _result(
+          text: 'Confirmed.',
+          intentId: ctx.pendingIntent,
+          category: MilkyCategory.productivity,
+          fromVoice: fromVoice,
+          now: now,
+        );
     }
-
-    return _result(
-      text: 'Action confirmed.',
-      intentId: activeContext.pendingIntent,
-      category: MilkyCategory.productivity,
-      fromVoice: fromVoice,
-      now: now,
-    );
   }
 
-  Future<MilkyEngineResult> _handleSlotResponse({
-    required MilkyContext activeContext,
-    required String sanitized,
-    required String normalized,
+  Future<MilkyEngineResult> _handleSlotResponse(
+    MilkyContext ctx,
+    String sanitized,
+    String normalized, {
     required bool fromVoice,
     required DateTime now,
   }) async {
-    final slots = Map<String, String>.from(activeContext.slots);
-    final slot = activeContext.awaitingSlot!;
+    final slots = Map<String, String>.from(ctx.slots);
+    final slot = ctx.awaitingSlot!;
 
-    if (activeContext.pendingIntent == MilkyIntentId.createTask) {
+    if (ctx.pendingIntent == MilkyIntentId.createTask) {
       if (slot == 'title') {
-        final extracted = MilkyIntentRegistry.extractTitle(sanitized) ?? _capitalize(sanitized);
-        if (extracted.length < 2) {
-          return _result(
-            text: 'Please share a clear task title.',
-            intentId: MilkyIntentId.createTask,
-            category: MilkyCategory.productivity,
-            nextContext: activeContext.copyWith(updatedAt: now),
-            fromVoice: fromVoice,
-            now: now,
-          );
-        }
-        slots['title'] = extracted;
+        final title = MilkyNlu.extractTitle(sanitized) ?? MilkyNlu.capitalize(sanitized);
+        slots['title'] = title;
         if (!slots.containsKey('dueDate')) {
           return _result(
-            text: 'When would you like to complete "$extracted"?',
+            text: 'When would you like to complete "$title"?',
             intentId: MilkyIntentId.createTask,
             category: MilkyCategory.productivity,
-            nextContext: activeContext.copyWith(
-              slots: slots,
-              awaitingSlot: 'dueDate',
-              updatedAt: now,
-            ),
+            nextContext: ctx.copyWith(slots: slots, awaitingSlot: 'dueDate', updatedAt: now),
             chips: const ['Today', 'Tomorrow', 'This Week', 'Cancel'],
             fromVoice: fromVoice,
             now: now,
           );
         }
       } else if (slot == 'dueDate') {
-        final dateLabel = MilkyIntentRegistry.extractDateLabel(sanitized) ?? _capitalize(sanitized);
-        slots['dueDate'] = dateLabel;
+        final parsed = MilkyNlu.extractDate(sanitized, now: now);
+        slots['dueDate'] = parsed?.label ?? MilkyNlu.capitalize(sanitized);
+        if (parsed != null) slots['dueIso'] = parsed.date.toIso8601String();
       }
-
-      final title = slots['title']!;
-      final dueDate = slots['dueDate']!;
       return _result(
-        text: 'Your task "$title" ($dueDate) is ready. Would you like me to create it?',
+        text: 'Your task "${slots['title']}" (${slots['dueDate']}) is ready. Would you like me to create it?',
         intentId: MilkyIntentId.createTask,
         category: MilkyCategory.productivity,
-        nextContext: activeContext.copyWith(
-          slots: slots,
-          clearAwaitingSlot: true,
-          awaitingConfirmation: true,
-          updatedAt: now,
-        ),
+        nextContext: ctx.copyWith(slots: slots, clearAwaitingSlot: true, awaitingConfirmation: true, updatedAt: now),
         chips: const ['Yes', 'No'],
         fromVoice: fromVoice,
         now: now,
       );
     }
 
-    if (activeContext.pendingIntent == MilkyIntentId.deleteTask && slot == 'title') {
-      final match = _findTask(sanitized);
-      if (match == null) {
+    if (ctx.pendingIntent == MilkyIntentId.createCareerNode) {
+      if (slot == 'title') {
+        final title = MilkyNlu.extractTitle(sanitized) ?? MilkyNlu.capitalize(sanitized);
+        slots['title'] = title;
         return _result(
-          text: 'I could not find a task matching "$sanitized". Please check the task name or say "Cancel".',
-          intentId: MilkyIntentId.deleteTask,
+          text: 'What deadline would you like for "$title"?',
+          intentId: MilkyIntentId.createCareerNode,
           category: MilkyCategory.productivity,
-          nextContext: activeContext.copyWith(updatedAt: now),
-          chips: const ["Show today's tasks", 'Cancel'],
+          nextContext: ctx.copyWith(slots: slots, awaitingSlot: 'dueDate', updatedAt: now),
+          chips: const ['Next Week', 'Cancel'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      } else if (slot == 'dueDate') {
+        final parsed = MilkyNlu.extractDate(sanitized, now: now);
+        slots['dueDate'] = parsed?.label ?? MilkyNlu.capitalize(sanitized);
+        return _result(
+          text: 'Ready to create goal "${slots['title']}" with target ${slots['dueDate']}. Confirm?',
+          intentId: MilkyIntentId.createCareerNode,
+          category: MilkyCategory.productivity,
+          nextContext: ctx.copyWith(slots: slots, clearAwaitingSlot: true, awaitingConfirmation: true, updatedAt: now),
+          chips: const ['Yes', 'No'],
           fromVoice: fromVoice,
           now: now,
         );
       }
-      slots['taskId'] = match.id;
-      slots['title'] = match.title;
+    }
+
+    if (ctx.pendingIntent == MilkyIntentId.addExpenseOrIncome) {
+      if (slot == 'amount') {
+        final amt = MilkyNlu.extractAmount(sanitized);
+        if (amt == null || amt <= 0) {
+          return _result(
+            text: 'Please enter a valid amount greater than 0 (for example, 250).',
+            intentId: MilkyIntentId.addExpenseOrIncome,
+            category: MilkyCategory.productivity,
+            nextContext: ctx.copyWith(updatedAt: now),
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+        slots['amount'] = amt.toString();
+        if (!slots.containsKey('title')) {
+          return _result(
+            text: 'What was this for (e.g. Food, Travel, Books)?',
+            intentId: MilkyIntentId.addExpenseOrIncome,
+            category: MilkyCategory.productivity,
+            nextContext: ctx.copyWith(slots: slots, awaitingSlot: 'title', updatedAt: now),
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+      } else if (slot == 'title') {
+        slots['title'] = MilkyNlu.capitalize(sanitized);
+        slots['category'] = MilkyNlu.extractExpenseCategory(normalized);
+      }
+      final amt = double.parse(slots['amount']!).toStringAsFixed(0);
       return _result(
-        text: 'Are you sure you want to delete "${match.title}"? This cannot be undone.',
-        intentId: MilkyIntentId.deleteTask,
+        text: 'Record ${slots['isIncome'] == 'true' ? 'income' : 'expense'} of ₹$amt for ${slots['title']}?',
+        intentId: MilkyIntentId.addExpenseOrIncome,
         category: MilkyCategory.productivity,
-        nextContext: activeContext.copyWith(
-          slots: slots,
-          clearAwaitingSlot: true,
-          awaitingConfirmation: true,
-          updatedAt: now,
-        ),
+        nextContext: ctx.copyWith(slots: slots, clearAwaitingSlot: true, awaitingConfirmation: true, updatedAt: now),
         chips: const ['Yes', 'No'],
         fromVoice: fromVoice,
         now: now,
       );
     }
 
-    if (activeContext.pendingIntent == MilkyIntentId.updateTask && slot == 'title') {
-      return _completeTaskByQuery(sanitized, fromVoice: fromVoice, now: now);
+    if (ctx.pendingIntent == MilkyIntentId.createJournalEntry && slot == 'content') {
+      final entry = JournalEntry(
+        id: 'j_${now.microsecondsSinceEpoch}',
+        title: slots['title'] ?? 'Journal Entry',
+        content: sanitized,
+        date: now,
+        mood: MilkyNlu.extractJournalMood(normalized),
+      );
+      workspace.addJournalEntry(entry);
+      return _result(
+        text: 'Saved your journal entry "${entry.title}" (${entry.mood}).',
+        spokenText: 'Saved your journal entry.',
+        intentId: MilkyIntentId.createJournalEntry,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
     }
 
-    if (activeContext.pendingIntent == MilkyIntentId.updateHabit && slot == 'habitTitle') {
+    if (ctx.pendingIntent == MilkyIntentId.deleteTask && slot == 'title') {
+      return _startDeleteTask('delete task $sanitized', fromVoice: fromVoice, now: now);
+    }
+    if (ctx.pendingIntent == MilkyIntentId.updateTask && slot == 'title') {
+      return _completeTaskByQuery(sanitized, fromVoice: fromVoice, now: now);
+    }
+    if (ctx.pendingIntent == MilkyIntentId.updateHabit && slot == 'habitTitle') {
       return _toggleHabitByQuery(sanitized, fromVoice: fromVoice, now: now);
     }
 
@@ -433,471 +837,31 @@ class MilkyRuleEngine {
     );
   }
 
-  MilkyEngineResult _handleGreeting({required bool fromVoice, required DateTime now}) {
-    final name = workspace.isLoggedIn && workspace.userName.trim().isNotEmpty
-        ? ' ${workspace.userName.trim().split(' ').first}'
-        : '';
-    return _result(
-      text: "Hi$name! I'm Milky, your WrindhaOS productivity assistant. How can I help you today?",
-      intentId: MilkyIntentId.greeting,
-      category: MilkyCategory.general,
-      chips: const ["Show today's tasks", 'Create a task', 'Plan my day', 'Open Focus Centre'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleSmallTalk(String normalized, {required bool fromVoice, required DateTime now}) {
-    String reply;
-    if (RegExp(r'\b(what is your name|who are you)\b').hasMatch(normalized)) {
-      reply = "I'm Milky, WrindhaOS's built-in productivity and growth assistant. I'm a rule-based digital assistant designed to help you stay organized.";
-    } else if (RegExp(r'\b(who developed you|who created you|who made you)\b').hasMatch(normalized)) {
-      reply = 'I was created by the WrindhaOS team to help you manage tasks, habits, schedules, and focus sessions smoothly.';
-    } else if (RegExp(r'\b(what is your age|how old are you)\b').hasMatch(normalized)) {
-      reply = "I don't have a human age — I'm a software assistant built into WrindhaOS!";
-    } else if (RegExp(r'\bhow are you\b').hasMatch(normalized)) {
-      reply = "I'm running smoothly and ready to help you have a focused, productive day. How are you doing?";
-    } else if (RegExp(r'\b(joke)\b').hasMatch(normalized)) {
-      reply = "Why did the calendar break up with the to-do list? Because it felt like its days were numbered! Ready to check today's tasks?";
-    } else if (RegExp(r'\b(motivate|motivation|quote)\b').hasMatch(normalized)) {
-      reply = 'Small consistent steps beat occasional giant leaps. Pick one priority task and give it 25 calm minutes in Focus Centre!';
-    } else if (RegExp(r'\b(tip|productivity tip)\b').hasMatch(normalized)) {
-      reply = 'Try time-blocking your single most important task first thing, and keep your daily habit list realistic so your streak stays strong.';
-    } else if (RegExp(r'\b(thank you|thanks)\b').hasMatch(normalized)) {
-      reply = "You're very welcome! Let me know whenever you need help with your tasks, habits, or schedule.";
-    } else {
-      reply = 'Goodbye! Stay consistent and come back anytime you want to organize your day.';
-    }
-
-    return _result(
-      text: reply,
-      intentId: MilkyIntentId.smallTalk,
-      category: MilkyCategory.general,
-      chips: const ["Show today's tasks", 'Show my habits', 'Motivate me'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleGeneralKnowledge(String normalized, {required bool fromVoice, required DateTime now}) {
-    String reply;
-    if (normalized.contains('pomodoro')) {
-      reply = 'The Pomodoro Technique breaks work into 25-minute focused intervals followed by 5-minute breaks. You can run it right inside WrindhaOS Focus Centre!';
-    } else if (normalized.contains('eisenhower')) {
-      reply = 'The Eisenhower Matrix organizes tasks into four quadrants by urgency and importance: Do First, Schedule, Delegate, and Eliminate.';
-    } else if (normalized.contains('smart')) {
-      reply = 'SMART stands for Specific, Measurable, Achievable, Relevant, and Time-bound — a clear framework for turning broad ambitions into actionable goals.';
-    } else if (normalized.contains('habit stacking')) {
-      reply = 'Habit stacking pairs a new habit with an existing daily routine (for example: "After my morning tea, I will review my tasks for 2 minutes").';
-    } else if (normalized.contains('time blocking')) {
-      reply = 'Time blocking assigns dedicated calendar blocks to specific tasks so your schedule reflects your actual priorities.';
-    } else {
-      reply = 'Spaced repetition reviews material at increasing intervals right before you would forget it, making study sessions much more efficient.';
-    }
-
-    return _result(
-      text: reply,
-      intentId: MilkyIntentId.generalKnowledge,
-      category: MilkyCategory.general,
-      chips: const ['Open Focus Centre', 'Create a task', 'Help'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleGeneralHelp({required bool fromVoice, required DateTime now}) {
-    return _result(
-      text: 'Here is what I can help you with:\n'
-          '• Tasks: "Create a task", "Show today\'s tasks", "Mark [task] done", "Delete task"\n'
-          '• Habits: "Show my habits", "Complete [habit] habit"\n'
-          '• Schedule & Goals: "Show my timetable", "Show my goals", "Show my progress"\n'
-          '• Focus & Planning: "Open Focus Centre", "Plan my day"',
-      intentId: MilkyIntentId.generalHelp,
-      category: MilkyCategory.general,
-      chips: const ["Show today's tasks", 'Create a task', 'Show my habits', 'Plan my day'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _startCreateTask(String sanitized, {required bool fromVoice, required DateTime now}) {
-    final title = MilkyIntentRegistry.extractTitle(sanitized);
-    final dueDate = MilkyIntentRegistry.extractDateLabel(sanitized);
-    final slots = <String, String>{};
-    if (title != null && title.isNotEmpty) slots['title'] = title;
-    if (dueDate != null && dueDate.isNotEmpty) slots['dueDate'] = dueDate;
-
-    if (!slots.containsKey('title')) {
-      return _result(
-        text: 'What task would you like to create?',
-        intentId: MilkyIntentId.createTask,
-        category: MilkyCategory.productivity,
-        nextContext: MilkyContext(
-          pendingIntent: MilkyIntentId.createTask,
-          slots: slots,
-          awaitingSlot: 'title',
-          updatedAt: now,
-        ),
-        chips: const ['Cancel'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    if (!slots.containsKey('dueDate')) {
-      return _result(
-        text: 'When would you like to complete "${slots['title']}"?',
-        intentId: MilkyIntentId.createTask,
-        category: MilkyCategory.productivity,
-        nextContext: MilkyContext(
-          pendingIntent: MilkyIntentId.createTask,
-          slots: slots,
-          awaitingSlot: 'dueDate',
-          updatedAt: now,
-        ),
-        chips: const ['Today', 'Tomorrow', 'This Week', 'Cancel'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    return _result(
-      text: 'Your task "${slots['title']}" (${slots['dueDate']}) is ready. Would you like me to create it?',
-      intentId: MilkyIntentId.createTask,
-      category: MilkyCategory.productivity,
-      nextContext: MilkyContext(
-        pendingIntent: MilkyIntentId.createTask,
-        slots: slots,
-        awaitingConfirmation: true,
-        updatedAt: now,
-      ),
-      chips: const ['Yes', 'No'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleShowTasks(String normalized, {required bool fromVoice, required DateTime now}) {
-    final allTasks = workspace.tasks;
-    final onlyToday = normalized.contains('today');
-    final filtered = onlyToday
-        ? allTasks.where((t) =>
-            t.dueDateLabel.toLowerCase() == 'today' ||
-            (t.dueDate.year == now.year && t.dueDate.month == now.month && t.dueDate.day == now.day))
-            .toList()
-        : allTasks;
-
-    if (filtered.isEmpty) {
-      return _result(
-        text: onlyToday
-            ? 'You have no tasks scheduled for today.'
-            : 'Your to-do list is currently empty.',
-        intentId: MilkyIntentId.showTasks,
-        category: MilkyCategory.productivity,
-        chips: const ['Create a task', 'Open To-Do'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    final pending = filtered.where((t) => !t.isCompleted).toList();
-    final completed = filtered.length - pending.length;
-    final lines = pending.take(5).map((t) => '• ${t.title} (${t.dueDateLabel})').join('\n');
-    final summary = pending.isEmpty
-        ? 'All ${filtered.length} task(s) are completed! Great work.'
-        : 'You have ${pending.length} pending task(s) and $completed completed:\n$lines';
-
-    return _result(
-      text: summary,
-      intentId: MilkyIntentId.showTasks,
-      category: MilkyCategory.productivity,
-      chips: const ['Create a task', 'Plan my day', 'Open To-Do'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleUpdateTask(String sanitized, {required bool fromVoice, required DateTime now}) {
-    final extracted = MilkyIntentRegistry.extractTitle(sanitized);
-    if (extracted == null || extracted.isEmpty) {
-      return _result(
-        text: 'Which task would you like to mark as completed?',
-        intentId: MilkyIntentId.updateTask,
-        category: MilkyCategory.productivity,
-        nextContext: MilkyContext(
-          pendingIntent: MilkyIntentId.updateTask,
-          awaitingSlot: 'title',
-          updatedAt: now,
-        ),
-        chips: workspace.tasks.where((t) => !t.isCompleted).take(3).map((t) => t.title).toList(),
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    return _completeTaskByQuery(extracted, fromVoice: fromVoice, now: now);
-  }
-
-  MilkyEngineResult _completeTaskByQuery(String query, {required bool fromVoice, required DateTime now}) {
-    final match = _findTask(query);
-    if (match == null) {
-      return _result(
-        text: 'I could not find a task matching "$query".',
-        intentId: MilkyIntentId.updateTask,
-        category: MilkyCategory.productivity,
-        chips: const ["Show today's tasks"],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    if (match.isCompleted) {
-      return _result(
-        text: '"${match.title}" is already marked as completed.',
-        intentId: MilkyIntentId.updateTask,
-        category: MilkyCategory.productivity,
-        chips: const ["Show today's tasks"],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    workspace.toggleTaskCompletion(match.id);
-    return _result(
-      text: 'Marked "${match.title}" as completed!',
-      intentId: MilkyIntentId.updateTask,
-      category: MilkyCategory.productivity,
-      chips: const ["Show today's tasks", 'Show my progress'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _startDeleteTask(String sanitized, {required bool fromVoice, required DateTime now}) {
-    final extracted = MilkyIntentRegistry.extractTitle(sanitized);
-    if (extracted == null || extracted.isEmpty) {
-      return _result(
-        text: 'Which task would you like to delete?',
-        intentId: MilkyIntentId.deleteTask,
-        category: MilkyCategory.productivity,
-        nextContext: MilkyContext(
-          pendingIntent: MilkyIntentId.deleteTask,
-          awaitingSlot: 'title',
-          updatedAt: now,
-        ),
-        chips: const ['Cancel'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    final match = _findTask(extracted);
-    if (match == null) {
-      return _result(
-        text: 'I could not find a task matching "$extracted".',
-        intentId: MilkyIntentId.deleteTask,
-        category: MilkyCategory.productivity,
-        chips: const ["Show today's tasks"],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    return _result(
-      text: 'Are you sure you want to delete "${match.title}"? This cannot be undone.',
-      intentId: MilkyIntentId.deleteTask,
-      category: MilkyCategory.productivity,
-      nextContext: MilkyContext(
-        pendingIntent: MilkyIntentId.deleteTask,
-        slots: {'taskId': match.id, 'title': match.title},
-        awaitingConfirmation: true,
-        updatedAt: now,
-      ),
-      chips: const ['Yes', 'No'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleShowHabits({required bool fromVoice, required DateTime now}) {
-    final active = workspace.habits.where((h) => h.status == 'active').toList();
-    if (active.isEmpty) {
-      return _result(
-        text: "You don't have any active habits tracked yet.",
-        intentId: MilkyIntentId.showHabits,
-        category: MilkyCategory.productivity,
-        chips: const ['Open Habits'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    final doneCount = active.where((h) => h.isCompleted).length;
-    final lines = active.take(5).map((h) {
-      final status = h.isCompleted ? 'Done' : 'Pending';
-      return '• ${h.title} ($status, ${h.streakDay}-day streak)';
-    }).join('\n');
-
-    return _result(
-      text: 'You have completed $doneCount of ${active.length} active habit(s):\n$lines',
-      intentId: MilkyIntentId.showHabits,
-      category: MilkyCategory.productivity,
-      chips: const ['Open Habits', 'Show my progress'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleUpdateHabit(String sanitized, {required bool fromVoice, required DateTime now}) {
-    final extracted = MilkyIntentRegistry.extractTitle(sanitized);
-    if (extracted == null || extracted.isEmpty) {
-      return _result(
-        text: 'Which habit would you like to update?',
-        intentId: MilkyIntentId.updateHabit,
-        category: MilkyCategory.productivity,
-        nextContext: MilkyContext(
-          pendingIntent: MilkyIntentId.updateHabit,
-          awaitingSlot: 'habitTitle',
-          updatedAt: now,
-        ),
-        chips: workspace.habits.where((h) => h.status == 'active').take(3).map((h) => h.title).toList(),
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    return _toggleHabitByQuery(extracted, fromVoice: fromVoice, now: now);
-  }
-
-  MilkyEngineResult _toggleHabitByQuery(String query, {required bool fromVoice, required DateTime now}) {
-    final q = query.toLowerCase().trim();
-    Habit? match;
-    for (final h in workspace.habits) {
-      if (h.title.toLowerCase() == q || h.title.toLowerCase().contains(q)) {
-        match = h;
-        break;
-      }
-    }
-    if (match == null) {
-      return _result(
-        text: 'I could not find a habit matching "$query".',
-        intentId: MilkyIntentId.updateHabit,
-        category: MilkyCategory.productivity,
-        chips: const ['Show my habits'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-    final wasCompleted = match.isCompleted;
-    workspace.toggleHabit(match.id);
-    return _result(
-      text: wasCompleted
-          ? 'Updated "${match.title}" back to pending.'
-          : 'Awesome! Marked your "${match.title}" habit as completed.',
-      intentId: MilkyIntentId.updateHabit,
-      category: MilkyCategory.productivity,
-      chips: const ['Show my habits', 'Show my progress'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleShowTimetable({required bool fromVoice, required DateTime now}) {
-    final upcoming = workspace.calendarEvents
-        .where((e) => e.endTime.isAfter(now) || (e.startTime.year == now.year && e.startTime.month == now.month && e.startTime.day == now.day))
-        .toList()
-      ..sort((a, b) => a.startTime.compareTo(b.startTime));
-
-    if (upcoming.isEmpty) {
-      return _result(
-        text: 'You have no upcoming events in your timetable right now.',
-        intentId: MilkyIntentId.showTimetable,
-        category: MilkyCategory.productivity,
-        chips: const ['Open Timetable', 'Plan my day'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    final fmt = DateFormat('EEE, h:mm a');
-    final lines = upcoming.take(5).map((e) => '• ${e.title} (${fmt.format(e.startTime)})').join('\n');
-    return _result(
-      text: 'Here is your upcoming schedule:\n$lines',
-      intentId: MilkyIntentId.showTimetable,
-      category: MilkyCategory.productivity,
-      chips: const ['Open Timetable', 'Open Focus Centre'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleShowGoals({required bool fromVoice, required DateTime now}) {
-    final allNodes = workspace.careerNodes;
-    final goals = allNodes.where((n) => n.section.toUpperCase() == 'GOAL').toList();
-    final displayList = goals.isNotEmpty ? goals : allNodes;
-
-    if (displayList.isEmpty) {
-      return _result(
-        text: "You haven't added any goals or roadmap milestones yet.",
-        intentId: MilkyIntentId.showGoals,
-        category: MilkyCategory.productivity,
-        chips: const ['Open Goals'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    final lines = displayList.take(5).map((g) => '• ${g.title} (${g.status})').join('\n');
-    return _result(
-      text: 'Here are your current goals & roadmap items:\n$lines',
-      intentId: MilkyIntentId.showGoals,
-      category: MilkyCategory.productivity,
-      chips: const ['Open Goals', 'Show my progress'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleShowProgress({required bool fromVoice, required DateTime now}) {
+  // ---------------------------------------------------------------------------
+  // Module Handlers
+  // ---------------------------------------------------------------------------
+  MilkyEngineResult _handleDashboardSummary({required bool fromVoice, required DateTime now}) {
     final totalTasks = workspace.tasks.length;
     final doneTasks = workspace.tasks.where((t) => t.isCompleted).length;
+    final pendingTasks = totalTasks - doneTasks;
     final activeHabits = workspace.habits.where((h) => h.status == 'active').toList();
     final doneHabits = activeHabits.where((h) => h.isCompleted).length;
-    final subjects = workspace.subjects;
-    final avgStudy = subjects.isEmpty
-        ? null
-        : (subjects.map((s) => s.progress).reduce((a, b) => a + b) / subjects.length * 100).round();
+    final todayEvents = workspace.calendarEvents
+        .where((e) => e.startTime.year == now.year && e.startTime.month == now.month && e.startTime.day == now.day)
+        .toList();
 
-    final buffer = StringBuffer()
-      ..writeln('Here is your current WrindhaOS progress:')
-      ..writeln('• Focus Score: ${workspace.focusScore} | Active Streak: ${workspace.activeStreak} day(s)')
-      ..writeln('• Tasks: $doneTasks/$totalTasks completed')
-      ..writeln('• Habits: $doneHabits/${activeHabits.length} completed');
-    if (avgStudy != null) {
-      buffer.writeln('• Studies: $avgStudy% average across ${subjects.length} subject(s)');
-    }
+    final summary = StringBuffer()
+      ..writeln("Here is your WrindhaOS dashboard summary:")
+      ..writeln("• Tasks: You've completed $doneTasks task(s) with $pendingTasks still pending.")
+      ..writeln("• Habits: $doneHabits of ${activeHabits.length} active habit(s) completed.")
+      ..writeln("• Schedule: ${todayEvents.length} event(s) on today's timetable.")
+      ..write("• Focus Score: ${workspace.focusScore} | Active Streak: ${workspace.activeStreak} day(s).");
 
     return _result(
-      text: buffer.toString().trim(),
-      intentId: MilkyIntentId.showProgress,
+      text: summary.toString(),
+      intentId: MilkyIntentId.dashboardSummary,
       category: MilkyCategory.productivity,
-      chips: const ['Open Analytics', 'Open Focus Centre'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleOpenScreen(String normalized, {required bool fromVoice, required DateTime now}) {
-    final target = MilkyIntentRegistry.extractScreenTarget(normalized);
-    if (target == null) {
-      return _result(
-        text: 'Which screen would you like me to open? For example: Focus Centre, To-Do, Habits, Timetable, Goals, Studies, or Analytics.',
-        intentId: MilkyIntentId.openScreen,
-        category: MilkyCategory.productivity,
-        chips: const ['Open Focus Centre', 'Open To-Do', 'Open Habits', 'Open Timetable'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    return _result(
-      text: 'Opening ${_screenLabel(target)} for you.',
-      intentId: MilkyIntentId.openScreen,
-      category: MilkyCategory.productivity,
-      navigationTarget: target,
+      chips: const ["Show today's tasks", 'Show my habits', 'Plan my day'],
       fromVoice: fromVoice,
       now: now,
     );
@@ -923,76 +887,949 @@ class MilkyRuleEngine {
       );
     }
 
-    final buffer = StringBuffer("Here's a practical plan based on your WrindhaOS data:\n");
+    final buffer = StringBuffer("Here is a practical plan from your WrindhaOS data:\n");
     if (todayEvents.isNotEmpty) {
-      final fmt = DateFormat('h:mm a');
-      buffer.writeln('1. Upcoming schedule: ${todayEvents.first.title} at ${fmt.format(todayEvents.first.startTime)}.');
+      buffer.writeln('1. Next scheduled item: ${todayEvents.first.title} at ${DateFormat('h:mm a').format(todayEvents.first.startTime)}.');
     }
     if (pendingTasks.isNotEmpty) {
-      final top = pendingTasks.take(3).map((t) => t.title).join(', ');
-      buffer.writeln('2. Top priority tasks: $top.');
+      buffer.writeln('2. Top priority tasks: ${pendingTasks.take(3).map((t) => t.title).join(", ")}.');
     }
     if (pendingHabits.isNotEmpty) {
-      final habits = pendingHabits.take(2).map((h) => h.title).join(', ');
-      buffer.writeln('3. Habits still to complete: $habits.');
+      buffer.write('3. Pending habits: ${pendingHabits.take(2).map((h) => h.title).join(", ")}.');
     }
-    buffer.write('Tip: Start with one 25-minute Focus Centre session on your top task.');
 
     return _result(
-      text: buffer.toString(),
+      text: buffer.toString().trim(),
       intentId: MilkyIntentId.dailyPlanning,
       category: MilkyCategory.productivity,
-      chips: const ['Open Focus Centre', "Show today's tasks", 'Show my habits'],
+      nextContext: _followUpContext(MilkyIntentId.dailyPlanning, 'todo', pendingTasks.map((t) => t.id).toList(), now),
+      chips: const ['Open Focus Centre', "Show today's tasks"],
       fromVoice: fromVoice,
       now: now,
     );
   }
 
+  MilkyEngineResult _startCreateTask(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized);
+    final parsedDate = MilkyNlu.extractDate(sanitized, now: now);
+    final dueTime = MilkyNlu.extractTime(sanitized);
+    final priority = MilkyNlu.extractPriority(normalized) ?? 1;
+
+    final slots = <String, String>{'priority': priority.toString()};
+    if (title != null && title.isNotEmpty) slots['title'] = title;
+    if (parsedDate != null) {
+      slots['dueDate'] = parsedDate.label;
+      slots['dueIso'] = parsedDate.date.toIso8601String();
+    }
+    if (dueTime != null) slots['dueTime'] = dueTime;
+
+    if (!slots.containsKey('title')) {
+      return _result(
+        text: 'What task would you like to create?',
+        intentId: MilkyIntentId.createTask,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.createTask, slots: slots, awaitingSlot: 'title', updatedAt: now),
+        chips: const ['Cancel'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    if (!slots.containsKey('dueDate')) {
+      return _result(
+        text: 'When would you like to complete "${slots['title']}"?',
+        intentId: MilkyIntentId.createTask,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.createTask, slots: slots, awaitingSlot: 'dueDate', updatedAt: now),
+        chips: const ['Today', 'Tomorrow', 'This Week', 'Cancel'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'Your task "${slots['title']}" (${slots['dueDate']}${dueTime != null ? " at $dueTime" : ""}) is ready. Would you like me to create it?',
+      intentId: MilkyIntentId.createTask,
+      category: MilkyCategory.productivity,
+      nextContext: MilkyContext(pendingIntent: MilkyIntentId.createTask, slots: slots, awaitingConfirmation: true, updatedAt: now),
+      chips: const ['Yes', 'No'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowTasks(String normalized, {required bool fromVoice, required DateTime now}) {
+    final all = workspace.tasks;
+    final today = DateTime(now.year, now.month, now.day);
+    List<Task> filtered = all;
+    String label = 'all';
+
+    if (normalized.contains('overdue')) {
+      filtered = all.where((t) => !t.isCompleted && t.dueDate.isBefore(today)).toList();
+      label = 'overdue';
+    } else if (RegExp(r'\b(high[- ]priority|urgent)\b').hasMatch(normalized)) {
+      filtered = all.where((t) => !t.isCompleted && t.priority == 1).toList();
+      label = 'high-priority';
+    } else if (normalized.contains('today')) {
+      filtered = all
+          .where((t) =>
+              t.dueDateLabel.toLowerCase() == 'today' ||
+              (t.dueDate.year == now.year && t.dueDate.month == now.month && t.dueDate.day == now.day))
+          .toList();
+      label = "today's";
+    }
+
+    if (filtered.isEmpty) {
+      return _result(
+        text: 'You have no $label tasks right now.',
+        intentId: MilkyIntentId.showTasks,
+        category: MilkyCategory.productivity,
+        chips: const ['Create a task', 'Open To-Do'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+
+    final pending = filtered.where((t) => !t.isCompleted).toList();
+    final completed = filtered.length - pending.length;
+    final lines = pending.take(5).map((t) => '• ${t.title} (${t.dueDateLabel})').join('\n');
+    final text = pending.isEmpty
+        ? 'All ${filtered.length} $label task(s) are completed!'
+        : 'You have ${pending.length} pending $label task(s)${completed > 0 ? " and $completed completed" : ""}:\n$lines';
+
+    return _result(
+      text: text,
+      intentId: MilkyIntentId.showTasks,
+      category: MilkyCategory.productivity,
+      nextContext: _followUpContext(MilkyIntentId.showTasks, 'todo', pending.map((t) => t.id).toList(), now),
+      chips: const ['Which ones are urgent?', 'Create a task'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleUpdateTask(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final extracted = MilkyNlu.extractTitle(sanitized);
+    if (extracted == null || extracted.isEmpty) {
+      return _result(
+        text: 'Which task would you like to update?',
+        intentId: MilkyIntentId.updateTask,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.updateTask, awaitingSlot: 'title', updatedAt: now),
+        chips: workspace.tasks.where((t) => !t.isCompleted).take(3).map((t) => t.title).toList(),
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+
+    final match = _findTask(extracted);
+    if (match == null) {
+      return _result(
+        text: 'I could not find a task matching "$extracted".',
+        intentId: MilkyIntentId.updateTask,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+
+    final newDate = MilkyNlu.extractDate(sanitized, now: now);
+    final newPriority = MilkyNlu.extractPriority(normalized);
+    if (newDate != null || newPriority != null) {
+      workspace.editTask(
+        match.id,
+        match.title,
+        newPriority ?? match.priority,
+        match.category,
+        dueDate: newDate?.date ?? match.dueDate,
+        dueDateLabel: newDate?.label ?? match.dueDateLabel,
+      );
+      return _result(
+        text: 'Updated "${match.title}"${newDate != null ? " deadline to ${newDate.label}" : ""}${newPriority != null ? " priority" : ""}.',
+        intentId: MilkyIntentId.updateTask,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+
+    return _completeTaskByQuery(extracted, reopen: normalized.contains('reopen'), fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _completeTaskByQuery(String query, {bool reopen = false, required bool fromVoice, required DateTime now}) {
+    final match = _findTask(query);
+    if (match == null) {
+      return _result(
+        text: 'I could not find a task matching "$query".',
+        intentId: MilkyIntentId.updateTask,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    if (!reopen && match.isCompleted) {
+      return _result(
+        text: '"${match.title}" is already marked completed.',
+        intentId: MilkyIntentId.updateTask,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    workspace.toggleTaskCompletion(match.id);
+    return _result(
+      text: reopen ? 'Reopened "${match.title}".' : 'Marked "${match.title}" as completed!',
+      intentId: MilkyIntentId.updateTask,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startDeleteTask(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final extracted = MilkyNlu.extractTitle(sanitized);
+    if (extracted == null || extracted.isEmpty) {
+      return _result(
+        text: 'Which task would you like to delete?',
+        intentId: MilkyIntentId.deleteTask,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.deleteTask, awaitingSlot: 'title', updatedAt: now),
+        chips: const ['Cancel'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final match = _findTask(extracted);
+    if (match == null) {
+      return _result(
+        text: 'I could not find a task matching "$extracted".',
+        intentId: MilkyIntentId.deleteTask,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteTask,
+      prompt: 'Are you sure you want to delete "${match.title}"? This cannot be undone.',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowMatrixTasks(String normalized, {required bool fromVoice, required DateTime now}) {
+    final list = normalized.contains('organize') ? workspace.organizeTasks : workspace.priorityMatrixTasks;
+    if (list.isEmpty) {
+      return _result(
+        text: 'You have no tasks in that matrix right now.',
+        intentId: MilkyIntentId.showMatrixTasks,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Priority Matrix'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final lines = list.take(5).map((t) => '• ${t.title} (P${t.priority})').join('\n');
+    return _result(
+      text: 'Here are your matrix tasks:\n$lines',
+      intentId: MilkyIntentId.showMatrixTasks,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleCreateMatrixTask(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized) ?? 'Important Task';
+    final priority = MilkyNlu.extractPriority(normalized) ?? 1;
+    workspace.addPriorityMatrixTask(title, 'WORK', priority: priority);
+    return _result(
+      text: 'Added "$title" (Priority $priority) to your Priority Matrix.',
+      intentId: MilkyIntentId.createMatrixTask,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowHabits(String normalized, {required bool fromVoice, required DateTime now}) {
+    final active = workspace.habits.where((h) => h.status == 'active').toList();
+    if (active.isEmpty) {
+      return _result(
+        text: "You don't have any active habits tracked yet.",
+        intentId: MilkyIntentId.showHabits,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Habits'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final onlyPending = normalized.contains('pending');
+    final list = onlyPending ? active.where((h) => !h.isCompleted).toList() : active;
+    final doneCount = active.where((h) => h.isCompleted).length;
+    final lines = list.take(5).map((h) => '• ${h.title} (${h.isCompleted ? "Done" : "Pending"}, ${h.streakDay}-day streak)').join('\n');
+    return _result(
+      text: list.isEmpty
+          ? 'All ${active.length} active habits are completed today!'
+          : 'You have completed $doneCount of ${active.length} active habit(s):\n$lines',
+      intentId: MilkyIntentId.showHabits,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startCreateHabit(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final limit = workspace.getHabitLimit();
+    if (limit != -1 && workspace.habits.length >= limit) {
+      return _result(
+        text: 'You have reached the Free Plan limit of $limit habits. Upgrade to WrindhaOS Pro for unlimited habits.',
+        intentId: MilkyIntentId.createHabit,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Plans'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final title = MilkyNlu.extractTitle(sanitized);
+    if (title == null || title.isEmpty) {
+      return _result(
+        text: 'What habit would you like to create?',
+        intentId: MilkyIntentId.createHabit,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final freq = normalized.contains('weekly') ? 'WEEKLY' : 'DAILY';
+    return _startConfirm(
+      intentId: MilkyIntentId.createHabit,
+      prompt: 'Create $freq habit "$title"?',
+      slots: {'title': title, 'frequency': freq},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleUpdateHabit(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final extracted = MilkyNlu.extractTitle(sanitized);
+    if (extracted == null || extracted.isEmpty) {
+      return _result(
+        text: 'Which habit would you like to mark completed?',
+        intentId: MilkyIntentId.updateHabit,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.updateHabit, awaitingSlot: 'habitTitle', updatedAt: now),
+        chips: workspace.habits.where((h) => h.status == 'active').take(3).map((h) => h.title).toList(),
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _toggleHabitByQuery(extracted, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _toggleHabitByQuery(String query, {required bool fromVoice, required DateTime now}) {
+    final q = query.toLowerCase().trim();
+    final match = workspace.habits.where((h) => h.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(
+        text: 'I could not find a habit matching "$query".',
+        intentId: MilkyIntentId.updateHabit,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final wasDone = match.isCompleted;
+    workspace.toggleHabit(match.id);
+    return _result(
+      text: wasDone ? 'Updated "${match.title}" back to pending.' : 'Marked your "${match.title}" habit as completed!',
+      intentId: MilkyIntentId.updateHabit,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handlePauseResumeHabit(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.habits.where((h) => q.isNotEmpty && h.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(
+        text: 'Which habit would you like to pause or resume?',
+        intentId: MilkyIntentId.pauseResumeHabit,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    if (normalized.contains('pause')) {
+      workspace.pauseHabit(match.id);
+      return _result(text: 'Paused "${match.title}".', intentId: MilkyIntentId.pauseResumeHabit, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    workspace.resumeHabit(match.id);
+    return _result(text: 'Resumed "${match.title}".', intentId: MilkyIntentId.pauseResumeHabit, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _startDeleteHabit(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.habits.where((h) => q.isNotEmpty && h.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that habit to delete.', intentId: MilkyIntentId.deleteHabit, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteHabit,
+      prompt: 'Are you sure you want to delete habit "${match.title}"?',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowStudies({required bool fromVoice, required DateTime now}) {
+    final subjects = workspace.subjects;
+    final pendingItems = workspace.studyItems.where((s) => !s.isCompleted).toList();
+    if (subjects.isEmpty && pendingItems.isEmpty) {
+      return _result(
+        text: "You haven't added any study subjects or assignments yet.",
+        intentId: MilkyIntentId.showStudies,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Studies'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final subjLines = subjects.take(4).map((s) => '• ${s.name}: ${(s.progress * 100).round()}%').join('\n');
+    return _result(
+      text: 'Your study overview (${pendingItems.length} pending item(s)):\n$subjLines',
+      intentId: MilkyIntentId.showStudies,
+      category: MilkyCategory.productivity,
+      chips: const ['Open Studies'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startCreateSubject(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final limit = workspace.getSubjectLimit();
+    if (limit != -1 && workspace.subjects.length >= limit) {
+      return _result(
+        text: 'You have reached the Free Plan limit of $limit subjects. Upgrade to WrindhaOS Pro for unlimited subjects.',
+        intentId: MilkyIntentId.createSubject,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Plans'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final name = MilkyNlu.extractTitle(sanitized);
+    if (name == null || name.isEmpty) {
+      return _result(text: 'Which subject name would you like to add?', intentId: MilkyIntentId.createSubject, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.createSubject,
+      prompt: 'Add "$name" to your study subjects?',
+      slots: {'title': name},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleCreateStudyItem(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized) ?? 'Study Assignment';
+    final subj = workspace.subjects.firstOrNull;
+    workspace.addStudyItem(
+      StudyItem(
+        id: 'si_${now.microsecondsSinceEpoch}',
+        subjectId: subj?.id ?? '',
+        subjectName: subj?.name ?? 'General',
+        title: title,
+        dueDate: MilkyNlu.extractDate(sanitized, now: now)?.date ?? now,
+      ),
+    );
+    return _result(text: 'Added study item "$title".', intentId: MilkyIntentId.createStudyItem, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _handleShowTimetable(String normalized, {required bool fromVoice, required DateTime now}) {
+    final parsed = MilkyNlu.extractDate(normalized, now: now);
+    final targetDate = parsed?.date;
+    final events = workspace.calendarEvents.where((e) {
+      if (targetDate != null) {
+        return e.startTime.year == targetDate.year && e.startTime.month == targetDate.month && e.startTime.day == targetDate.day;
+      }
+      return e.endTime.isAfter(now) || (e.startTime.year == now.year && e.startTime.month == now.month && e.startTime.day == now.day);
+    }).toList()
+      ..sort((a, b) => a.startTime.compareTo(b.startTime));
+
+    if (events.isEmpty) {
+      return _result(
+        text: 'You have no events scheduled${parsed != null ? " for ${parsed.label}" : ""}.',
+        intentId: MilkyIntentId.showTimetable,
+        category: MilkyCategory.productivity,
+        nextContext: _followUpContext(MilkyIntentId.showTimetable, 'timetable', const [], now),
+        chips: const ['Open Timetable', 'When am I free?'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+
+    final fmt = DateFormat('EEE, h:mm a');
+    final lines = events.take(5).map((e) => '• ${e.title} (${fmt.format(e.startTime)})').join('\n');
+    return _result(
+      text: 'Schedule${parsed != null ? " for ${parsed.label}" : ""}:\n$lines',
+      intentId: MilkyIntentId.showTimetable,
+      category: MilkyCategory.productivity,
+      nextContext: _followUpContext(MilkyIntentId.showTimetable, 'timetable', events.map((e) => e.id).toList(), now),
+      chips: const ['When am I free?', 'Open Timetable'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleFindFreeTime(String normalized, {required bool fromVoice, required DateTime now}) {
+    final target = MilkyNlu.extractDate(normalized, now: now)?.date ?? DateTime(now.year, now.month, now.day);
+    final dayEvents = workspace.calendarEvents
+        .where((e) => e.startTime.year == target.year && e.startTime.month == target.month && e.startTime.day == target.day)
+        .toList()
+      ..sort((a, b) => a.startTime.compareTo(b.startTime));
+
+    if (dayEvents.isEmpty) {
+      return _result(
+        text: 'Your schedule is completely open on that day—no calendar events or conflicts.',
+        intentId: MilkyIntentId.findFreeTime,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final fmt = DateFormat('h:mm a');
+    final busy = dayEvents.map((e) => '${fmt.format(e.startTime)}–${fmt.format(e.endTime)} (${e.title})').join(', ');
+    return _result(
+      text: 'Your scheduled blocks are: $busy. Any time outside those blocks is free.',
+      intentId: MilkyIntentId.findFreeTime,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startCreateScheduleEvent(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized) ?? 'Study Session';
+    final parsed = MilkyNlu.extractDate(sanitized, now: now);
+    final date = parsed?.date ?? now;
+    return _startConfirm(
+      intentId: MilkyIntentId.createScheduleEvent,
+      prompt: 'Schedule "$title" for ${parsed?.label ?? "Today"}?',
+      slots: {'title': title, 'dueIso': date.toIso8601String(), 'hour': '10', 'minute': '0'},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startDeleteScheduleEvent(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.calendarEvents.where((e) => q.isNotEmpty && e.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that schedule event.', intentId: MilkyIntentId.deleteScheduleEvent, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteScheduleEvent,
+      prompt: 'Remove "${match.title}" from your timetable?',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleLogFocusSession(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final mins = MilkyNlu.extractMinutes(sanitized) ?? 25;
+    if (normalized.contains('log') || normalized.contains('complete') || normalized.contains('record')) {
+      workspace.recordFocusSession(mins);
+      return _result(
+        text: 'Recorded a $mins-minute focus session! Your Focus Score is now ${workspace.focusScore}.',
+        intentId: MilkyIntentId.logFocusSession,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'Opening Focus Centre for a $mins-minute session. Stay focused!',
+      intentId: MilkyIntentId.logFocusSession,
+      category: MilkyCategory.productivity,
+      navigationTarget: MilkyNavigationTarget.focusCentre,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowFinanceSummary(String normalized, {required bool fromVoice, required DateTime now}) {
+    final type = normalized.contains('week') ? AnalyticsDateRangeType.thisWeek : AnalyticsDateRangeType.thisMonth;
+    final period = DateRangePeriod.fromType(type);
+    final data = workspace.calculateExpenses(period);
+    return _result(
+      text: 'Finance summary (${period.label}):\n'
+          '• Spent: ₹${data.totalSpent.toStringAsFixed(0)} | Income: ₹${data.totalIncome.toStringAsFixed(0)}\n'
+          '• Monthly Budget: ₹${data.monthlyBudget.toStringAsFixed(0)} | Remaining: ₹${data.remainingBudget.toStringAsFixed(0)}\n'
+          '• Available Balance: ₹${workspace.availableBalance.toStringAsFixed(0)}',
+      intentId: MilkyIntentId.showFinanceSummary,
+      category: MilkyCategory.productivity,
+      chips: const ['Open Finance', 'Add an expense'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startAddExpenseOrIncome(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final amount = MilkyNlu.extractAmount(sanitized);
+    final isIncome = RegExp(r'\b(income|earned|received|salary)\b').hasMatch(normalized);
+    final category = MilkyNlu.extractExpenseCategory(normalized);
+    final slots = <String, String>{
+      'isIncome': isIncome.toString(),
+      'category': category,
+      'title': category,
+    };
+    if (amount != null && amount > 0) {
+      slots['amount'] = amount.toString();
+      return _startConfirm(
+        intentId: MilkyIntentId.addExpenseOrIncome,
+        prompt: 'Record ${isIncome ? "income" : "expense"} of ₹${amount.toStringAsFixed(0)} for $category?',
+        slots: slots,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'What amount would you like to record?',
+      intentId: MilkyIntentId.addExpenseOrIncome,
+      category: MilkyCategory.productivity,
+      nextContext: MilkyContext(pendingIntent: MilkyIntentId.addExpenseOrIncome, slots: slots, awaitingSlot: 'amount', updatedAt: now),
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startEditMonthlyBudget(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final amount = MilkyNlu.extractAmount(sanitized);
+    if (amount == null || amount <= 0) {
+      return _result(
+        text: 'Please specify a valid monthly budget amount (for example, "Set monthly budget to 15000").',
+        intentId: MilkyIntentId.editMonthlyBudget,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.editMonthlyBudget,
+      prompt: 'Update your monthly budget to ₹${amount.toStringAsFixed(0)}?',
+      slots: {'amount': amount.toString()},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startDeleteExpense(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.expenses.where((e) => q.isNotEmpty && e.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that financial transaction.', intentId: MilkyIntentId.deleteExpense, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteExpense,
+      prompt: 'Delete transaction "${match.title}" (₹${match.amount.toStringAsFixed(0)})?',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowAnalytics(String normalized, {required bool fromVoice, required DateTime now}) {
+    final type = normalized.contains('month') ? AnalyticsDateRangeType.thisMonth : AnalyticsDateRangeType.thisWeek;
+    final period = DateRangePeriod.fromType(type);
+    final overview = workspace.calculateOverview(period);
+    final habits = workspace.calculateHabits(period);
+    final studies = workspace.calculateStudies(period);
+
+    return _result(
+      text: 'Analytics Report (${period.label}):\n'
+          '• Overall Productivity Score: ${overview.overallProgressScore}/100\n'
+          '• Habit Consistency: ${(habits.overallConsistency * 100).round()}% (Best streak: ${habits.bestStreak}d)\n'
+          '• Study Completion: ${(studies.completionRate * 100).round()}% (${studies.completedStudyItems}/${studies.totalStudyItems} items)\n'
+          '• Focus Score: ${workspace.focusScore}',
+      intentId: MilkyIntentId.showAnalytics,
+      category: MilkyCategory.productivity,
+      chips: const ['Open Analytics', 'How is my day going?'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowJournal(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final entries = workspace.journalEntries;
+    if (entries.isEmpty) {
+      return _result(
+        text: "You haven't written any journal entries yet.",
+        intentId: MilkyIntentId.showJournalEntries,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Notes'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final fmt = DateFormat('MMM d');
+    final lines = entries.take(4).map((e) => '• ${e.title} (${e.mood}, ${fmt.format(e.date)})').join('\n');
+    return _result(
+      text: 'You have ${entries.length} journal entry(ies):\n$lines',
+      spokenText: 'You have ${entries.length} journal entries. Their titles are shown on screen for privacy.',
+      intentId: MilkyIntentId.showJournalEntries,
+      category: MilkyCategory.productivity,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startCreateJournal(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized) ?? 'Daily Reflection';
+    return _result(
+      text: 'What would you like to write in your journal entry "$title"?',
+      intentId: MilkyIntentId.createJournalEntry,
+      category: MilkyCategory.productivity,
+      nextContext: MilkyContext(
+        pendingIntent: MilkyIntentId.createJournalEntry,
+        slots: {'title': title},
+        awaitingSlot: 'content',
+        updatedAt: now,
+      ),
+      chips: const ['Cancel'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startDeleteJournal(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.journalEntries.where((j) => q.isNotEmpty && j.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that journal entry.', intentId: MilkyIntentId.deleteJournalEntry, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteJournalEntry,
+      prompt: 'Are you sure you want to delete journal entry "${match.title}"?',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleShowGoalsAndRoadmap({required bool fromVoice, required DateTime now}) {
+    final nodes = workspace.careerNodes;
+    if (nodes.isEmpty) {
+      return _result(
+        text: "You haven't added any goals, milestones, or career roadmap nodes yet.",
+        intentId: MilkyIntentId.showGoalsAndRoadmap,
+        category: MilkyCategory.productivity,
+        chips: const ['Create a goal', 'Open Career Roadmap'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final lines = nodes.take(5).map((g) => '• [${g.section}] ${g.title} (${g.status})').join('\n');
+    return _result(
+      text: 'Here are your goals & career roadmap items:\n$lines',
+      intentId: MilkyIntentId.showGoalsAndRoadmap,
+      category: MilkyCategory.productivity,
+      chips: const ['Create a goal', 'Open Career Roadmap'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startCreateCareerNode(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized);
+    if (title == null || title.isEmpty) {
+      return _result(
+        text: 'What is your goal or milestone?',
+        intentId: MilkyIntentId.createCareerNode,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(
+          pendingIntent: MilkyIntentId.createCareerNode,
+          slots: {'section': 'GOAL'},
+          awaitingSlot: 'title',
+          updatedAt: now,
+        ),
+        chips: const ['Cancel'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.createCareerNode,
+      prompt: 'Create goal "$title"?',
+      slots: {'section': 'GOAL', 'title': title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleToggleCareerNode(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.careerNodes.where((n) => q.isNotEmpty && n.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that goal or roadmap node.', intentId: MilkyIntentId.toggleCareerNode, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    workspace.toggleCareerNode(match.id);
+    return _result(text: 'Updated "${match.title}".', intentId: MilkyIntentId.toggleCareerNode, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _startDeleteCareerNode(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final q = (MilkyNlu.extractTitle(sanitized) ?? '').toLowerCase();
+    final match = workspace.careerNodes.where((n) => q.isNotEmpty && n.title.toLowerCase().contains(q)).firstOrNull;
+    if (match == null) {
+      return _result(text: 'I could not find that goal or milestone to delete.', intentId: MilkyIntentId.deleteCareerNode, category: MilkyCategory.productivity, fromVoice: fromVoice, now: now);
+    }
+    return _startConfirm(
+      intentId: MilkyIntentId.deleteCareerNode,
+      prompt: 'Delete "${match.title}" from your goals/roadmap?',
+      slots: {'id': match.id, 'title': match.title},
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleOpenScreen(String normalized, {required bool fromVoice, required DateTime now}) {
+    final target = MilkyNlu.extractScreenTarget(normalized);
+    if (target == null) {
+      return _result(
+        text: 'Which screen would you like me to open? For example: Focus Centre, To-Do, Habits, Timetable, Studies, Finance, Analytics, Notes, Goals, Career Roadmap, or Profile.',
+        intentId: MilkyIntentId.openScreen,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final entry = MilkyScreenRegistry.get(target);
+    if (entry?.requiredFeature != null && !workspace.hasAccess(entry!.requiredFeature!)) {
+      return _result(
+        text: '${entry.requiredFeature!.displayName} requires WrindhaOS Pro. Would you like to open WrindhaOS Plans?',
+        intentId: MilkyIntentId.openScreen,
+        category: MilkyCategory.productivity,
+        chips: const ['Open Plans'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'Opening ${entry?.label ?? target.name} for you.',
+      intentId: MilkyIntentId.openScreen,
+      category: MilkyCategory.productivity,
+      navigationTarget: target,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleSmallTalk(String normalized, {required bool fromVoice, required DateTime now}) {
+    String reply;
+    if (RegExp(r'\b(what is your name|who are you)\b').hasMatch(normalized)) {
+      reply = "I'm Milky, WrindhaOS's built-in digital productivity assistant.";
+    } else if (RegExp(r'\b(who developed you|who created you|who made you)\b').hasMatch(normalized)) {
+      reply = 'I was created by the WrindhaOS team to help you manage your entire productivity workspace.';
+    } else if (RegExp(r'\b(what is your age|how old are you)\b').hasMatch(normalized)) {
+      reply = "I don't have a human age — I'm a software assistant built into WrindhaOS!";
+    } else if (RegExp(r'\bhow are you\b').hasMatch(normalized)) {
+      reply = "I'm running smoothly and ready to help you stay organized. How can I help?";
+    } else if (RegExp(r'\b(joke)\b').hasMatch(normalized)) {
+      reply = "Why did the calendar break up with the to-do list? Because it felt like its days were numbered!";
+    } else if (RegExp(r'\b(motivate|motivation|quote)\b').hasMatch(normalized)) {
+      reply = 'Small consistent steps beat occasional giant leaps. Pick one priority task and give it 25 focused minutes!';
+    } else if (RegExp(r'\b(tip|productivity tip)\b').hasMatch(normalized)) {
+      reply = 'Time-block your single most important task first thing, and keep your daily habit list realistic.';
+    } else if (RegExp(r'\b(thank you|thanks)\b').hasMatch(normalized)) {
+      reply = "You're very welcome!";
+    } else {
+      reply = 'Goodbye! Come back anytime you want to organize your day.';
+    }
+    return _result(text: reply, intentId: MilkyIntentId.smallTalk, category: MilkyCategory.general, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _handleGeneralKnowledge(String normalized, {required bool fromVoice, required DateTime now}) {
+    String reply;
+    if (normalized.contains('pomodoro')) {
+      reply = 'The Pomodoro Technique breaks work into 25-minute focused intervals followed by 5-minute breaks. You can use it in WrindhaOS Focus Centre!';
+    } else if (normalized.contains('eisenhower')) {
+      reply = 'The Eisenhower Matrix organizes tasks into four quadrants by urgency and importance: Do First, Schedule, Delegate, and Eliminate.';
+    } else if (normalized.contains('smart')) {
+      reply = 'SMART stands for Specific, Measurable, Achievable, Relevant, and Time-bound.';
+    } else if (normalized.contains('focus centre')) {
+      reply = 'Focus Centre provides a 25-minute Pomodoro timer and Stopwatch that keep your screen awake while running and update your Focus Score.';
+    } else if (normalized.contains('create a goal')) {
+      reply = 'Just say "Create a goal" and I will walk you through setting the title and target deadline!';
+    } else {
+      reply = 'Habit stacking pairs a new habit with an existing daily routine to make consistency effortless.';
+    }
+    return _result(text: reply, intentId: MilkyIntentId.generalKnowledge, category: MilkyCategory.general, fromVoice: fromVoice, now: now);
+  }
+
+  MilkyEngineResult _handleGeneralHelp({required bool fromVoice, required DateTime now}) {
+    return _result(
+      text: 'I can help you operate all of WrindhaOS:\n'
+          '• Dashboard & Planning: "How is my day going?", "Plan my day"\n'
+          '• Tasks & Matrix: "Create a task", "Show high-priority tasks", "Reschedule overdue tasks"\n'
+          '• Habits & Studies: "Show my habits", "Add Mathematics to my study plan"\n'
+          '• Timetable & Focus: "Show tomorrow\'s timetable", "When am I free?", "Start a 25-minute focus session"\n'
+          '• Finance & Analytics: "Add expense of 250 rupees for food", "Weekly productivity report"\n'
+          '• Journal, Goals & Settings: "Create a journal entry", "Create a goal", "Switch to dark mode"',
+      intentId: MilkyIntentId.generalHelp,
+      category: MilkyCategory.general,
+      chips: const ['How is my day going?', "Show today's tasks", 'Weekly productivity report'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
   Task? _findTask(String query) {
     final q = query.toLowerCase().trim();
-    for (final t in workspace.tasks) {
-      if (t.title.toLowerCase() == q) return t;
-    }
-    for (final t in workspace.tasks) {
-      if (t.title.toLowerCase().contains(q)) return t;
-    }
-    return null;
+    return workspace.tasks.where((t) => t.title.toLowerCase() == q).firstOrNull ??
+        workspace.tasks.where((t) => t.title.toLowerCase().contains(q)).firstOrNull;
   }
 
-  String _screenLabel(MilkyNavigationTarget target) {
-    switch (target) {
-      case MilkyNavigationTarget.focusCentre:
-        return 'Focus Centre';
-      case MilkyNavigationTarget.todo:
-        return 'To-Do';
-      case MilkyNavigationTarget.habits:
-        return 'Habits';
-      case MilkyNavigationTarget.timetable:
-        return 'Timetable';
-      case MilkyNavigationTarget.goals:
-        return 'Personal Growth & Goals';
-      case MilkyNavigationTarget.studies:
-        return 'Studies';
-      case MilkyNavigationTarget.analytics:
-        return 'Analytics';
-      case MilkyNavigationTarget.expenses:
-        return 'Expense Tracker';
-      case MilkyNavigationTarget.notes:
-        return 'Notes & Journal';
-      case MilkyNavigationTarget.profile:
-        return 'Profile';
-      case MilkyNavigationTarget.plans:
-        return 'WrindhaOS Plans';
-    }
+  MilkyContext _followUpContext(MilkyIntentId intent, String module, List<String> ids, DateTime now) {
+    return MilkyContext(
+      pendingIntent: intent,
+      lastModule: module,
+      lastResultIds: ids,
+      updatedAt: now,
+    );
   }
 
-  String _capitalize(String s) {
-    if (s.isEmpty) return s;
-    return s[0].toUpperCase() + s.substring(1);
+  MilkyEngineResult _startConfirm({
+    required MilkyIntentId intentId,
+    required String prompt,
+    Map<String, String> slots = const {},
+    required bool fromVoice,
+    required DateTime now,
+  }) {
+    return _result(
+      text: prompt,
+      intentId: intentId,
+      category: MilkyCategory.productivity,
+      nextContext: MilkyContext(
+        pendingIntent: intentId,
+        slots: slots,
+        awaitingConfirmation: true,
+        updatedAt: now,
+      ),
+      chips: const ['Yes', 'No'],
+      fromVoice: fromVoice,
+      now: now,
+    );
   }
 
   MilkyEngineResult _result({
     required String text,
+    String? spokenText,
     required MilkyIntentId intentId,
     required MilkyCategory category,
     MilkyContext? nextContext,
@@ -1007,6 +1844,7 @@ class MilkyRuleEngine {
       reply: MilkyMessage(
         id: 'milky_${now.microsecondsSinceEpoch}_$_msgSeq',
         text: text,
+        spokenText: spokenText,
         isUser: false,
         timestamp: now,
         intentId: intentId,

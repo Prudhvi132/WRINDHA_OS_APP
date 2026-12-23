@@ -1,3 +1,5 @@
+import '../../config/subscription_config.dart';
+
 /// Categories of conversation supported by Milky.
 enum MilkyCategory {
   productivity,
@@ -5,49 +7,128 @@ enum MilkyCategory {
   unsupported,
 }
 
-/// Structured intent identifiers for Milky's rule-based engine.
+/// Structured intent identifiers covering all WrindhaOS modules.
 enum MilkyIntentId {
+  // General & Unsupported
   greeting,
   smallTalk,
   generalKnowledge,
+  generalHelp,
+  unsupportedRequest,
+  unknownIntent,
+
+  // Dashboard & Daily Planning
+  dashboardSummary,
+  dailyPlanning,
+
+  // To-Do Tasks
   createTask,
   showTasks,
   updateTask,
   deleteTask,
+  rescheduleOverdueTasks,
+
+  // Priority & Organize Matrices
+  showMatrixTasks,
+  createMatrixTask,
+  updateMatrixTask,
+  deleteMatrixTask,
+
+  // Habits
   showHabits,
+  createHabit,
   updateHabit,
+  editHabit,
+  pauseResumeHabit,
+  deleteHabit,
+
+  // Studies & Syllabus
+  showStudies,
+  createSubject,
+  createStudyItem,
+  toggleStudyItem,
+  createStudyUnit,
+  toggleStudyTopic,
+  deleteStudyEntity,
+
+  // Timetable & Calendar
   showTimetable,
-  showGoals,
-  showProgress,
-  openScreen,
+  createScheduleEvent,
+  updateScheduleEvent,
+  deleteScheduleEvent,
+  findFreeTime,
+
+  // Focus Centre
   focusAssistance,
-  dailyPlanning,
-  generalHelp,
-  unsupportedRequest,
-  unknownIntent,
+  logFocusSession,
+  showFocusStats,
+
+  // Finance & Expenses
+  showFinanceSummary,
+  addExpenseOrIncome,
+  editMonthlyBudget,
+  deleteExpense,
+
+  // Analytics
+  showAnalytics,
+
+  // Journal & Notes
+  showJournalEntries,
+  createJournalEntry,
+  updateJournalEntry,
+  deleteJournalEntry,
+
+  // Goals, Milestones & Career Roadmap
+  showGoalsAndRoadmap,
+  createCareerNode,
+  toggleCareerNode,
+  deleteCareerNode,
+
+  // Profile, Settings, Notifications & Plans
+  showProfileAndSettings,
+  updateProfileName,
+  toggleTheme,
+  showNotifications,
+  clearNotifications,
+  syncCloudData,
+  logoutRequest,
+  showPlansAndSubscription,
+
+  // Centralized Navigation
+  openScreen,
 }
 
-/// Supported in-app navigation targets triggered by Milky.
+/// Supported in-app navigation targets registered in MilkyScreenRegistry.
 enum MilkyNavigationTarget {
   focusCentre,
   todo,
+  priorityMatrix,
+  organizeMatrix,
   habits,
   timetable,
   goals,
+  careerRoadmap,
+  milestones,
   studies,
   analytics,
   expenses,
   notes,
   profile,
   plans,
+  pricing,
+  paymentHistory,
+  aboutUs,
+  terms,
 }
 
-/// Active multi-turn conversation state retained across turns.
+/// Active multi-turn and follow-up conversation state.
 class MilkyContext {
   final MilkyIntentId pendingIntent;
   final Map<String, String> slots;
   final String? awaitingSlot;
   final bool awaitingConfirmation;
+  final String? lastModule;
+  final List<String> lastResultIds;
   final DateTime updatedAt;
 
   const MilkyContext({
@@ -55,6 +136,8 @@ class MilkyContext {
     this.slots = const {},
     this.awaitingSlot,
     this.awaitingConfirmation = false,
+    this.lastModule,
+    this.lastResultIds = const [],
     required this.updatedAt,
   });
 
@@ -64,6 +147,8 @@ class MilkyContext {
     String? awaitingSlot,
     bool clearAwaitingSlot = false,
     bool? awaitingConfirmation,
+    String? lastModule,
+    List<String>? lastResultIds,
     DateTime? updatedAt,
   }) {
     return MilkyContext(
@@ -71,25 +156,33 @@ class MilkyContext {
       slots: slots ?? this.slots,
       awaitingSlot: clearAwaitingSlot ? null : (awaitingSlot ?? this.awaitingSlot),
       awaitingConfirmation: awaitingConfirmation ?? this.awaitingConfirmation,
+      lastModule: lastModule ?? this.lastModule,
+      lastResultIds: lastResultIds ?? this.lastResultIds,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 }
 
-/// Declarative definition for an intent in Milky's modular registry.
-class MilkyIntentDefinition {
-  final MilkyIntentId id;
+/// Declarative capability entry in Milky's centralized feature registry.
+class MilkyCapabilityDefinition {
+  final String moduleId;
+  final String capabilityId;
+  final MilkyIntentId intentId;
   final MilkyCategory category;
   final int priority;
+  final AppFeature? requiredFeature;
   final List<RegExp> triggerPatterns;
   final List<String> requiredSlots;
   final List<String> optionalSlots;
   final bool requiresConfirmation;
 
-  const MilkyIntentDefinition({
-    required this.id,
+  const MilkyCapabilityDefinition({
+    required this.moduleId,
+    required this.capabilityId,
+    required this.intentId,
     required this.category,
     required this.priority,
+    this.requiredFeature,
     required this.triggerPatterns,
     this.requiredSlots = const [],
     this.optionalSlots = const [],

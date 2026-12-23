@@ -1,21 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/app_provider.dart';
-import '../../screens/analytics_screen.dart';
-import '../../screens/calendar_screen.dart';
-import '../../screens/expense_tracker_screen.dart';
-import '../../screens/focus_timer_screen.dart';
-import '../../screens/habit_tracker_screen.dart';
-import '../../screens/notes_screen.dart';
-import '../../screens/personal_growth_screen.dart';
-import '../../screens/pro_plans_screen.dart';
-import '../../screens/profile_screen.dart';
-import '../../screens/studies_screen.dart';
-import '../../screens/todo_screen.dart';
 import '../../theme/app_theme.dart';
 import 'milky_controller.dart';
 import 'milky_models.dart';
 import 'milky_rule_engine.dart';
+import 'milky_screen_registry.dart';
 
 /// Dedicated chat & voice interface for Milky, WrindhaOS's productivity assistant.
 class MilkyChatScreen extends StatefulWidget {
@@ -107,43 +97,9 @@ class _MilkyChatScreenState extends State<MilkyChatScreen> with WidgetsBindingOb
       widget.onNavigate!(target);
       return;
     }
-    Widget destination;
-    switch (target) {
-      case MilkyNavigationTarget.focusCentre:
-        destination = const FocusTimerScreen();
-        break;
-      case MilkyNavigationTarget.todo:
-        destination = const TodoScreen();
-        break;
-      case MilkyNavigationTarget.habits:
-        destination = const HabitTrackerScreen();
-        break;
-      case MilkyNavigationTarget.timetable:
-        destination = const CalendarScreen();
-        break;
-      case MilkyNavigationTarget.goals:
-        destination = const PersonalGrowthScreen();
-        break;
-      case MilkyNavigationTarget.studies:
-        destination = const StudiesScreen();
-        break;
-      case MilkyNavigationTarget.analytics:
-        destination = const AnalyticsScreen();
-        break;
-      case MilkyNavigationTarget.expenses:
-        destination = const ExpenseTrackerScreen();
-        break;
-      case MilkyNavigationTarget.notes:
-        destination = const NotesScreen();
-        break;
-      case MilkyNavigationTarget.profile:
-        destination = const ProfileScreen();
-        break;
-      case MilkyNavigationTarget.plans:
-        destination = const ProPlansScreen();
-        break;
-    }
-    Navigator.of(context).push(MaterialPageRoute(builder: (_) => destination));
+    final entry = MilkyScreenRegistry.get(target);
+    if (entry == null) return;
+    Navigator.of(context).push(MaterialPageRoute(builder: entry.builder));
   }
 
   @override
