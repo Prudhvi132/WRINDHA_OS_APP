@@ -1,4 +1,12 @@
 import '../../config/subscription_config.dart';
+import 'milky_planning_engine.dart';
+
+/// Primary operating modes for Milky inside WrindhaOS.
+enum MilkyMode {
+  assistant,
+  tutorial,
+  planning,
+}
 
 /// Categories of conversation supported by Milky.
 enum MilkyCategory {
@@ -20,6 +28,24 @@ enum MilkyIntentId {
   // Dashboard & Daily Planning
   dashboardSummary,
   dailyPlanning,
+
+  // Tutorial Mode
+  startTutorialMode,
+  tutorialModuleGuide,
+  tutorialProgress,
+
+  // Automatic Planning, Recovery, Reminders & Insights
+  autoPlanDay,
+  autoPlanWeek,
+  autoPlanMonth,
+  dynamicReschedule,
+  explainTaskPriority,
+  goalToAction,
+  recoverMissedTasks,
+  scheduleReminder,
+  configureReminderSettings,
+  updateProductivityPreferences,
+  showRecommendations,
 
   // To-Do Tasks
   createTask,
@@ -201,6 +227,7 @@ class MilkyMessage {
   final MilkyCategory? category;
   final List<String> suggestionChips;
   final MilkyNavigationTarget? navigationTarget;
+  final MilkyProposedPlan? proposedPlan;
   final bool isError;
   final bool fromVoice;
 
@@ -214,6 +241,7 @@ class MilkyMessage {
     this.category,
     this.suggestionChips = const [],
     this.navigationTarget,
+    this.proposedPlan,
     this.isError = false,
     this.fromVoice = false,
   });

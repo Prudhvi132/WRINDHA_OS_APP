@@ -12,6 +12,7 @@ class MilkyController extends ChangeNotifier {
 
   final List<MilkyMessage> _messages = [];
   MilkyContext? _context;
+  MilkyMode _mode = MilkyMode.assistant;
   bool _isProcessing = false;
   bool _isListening = false;
   bool _isSpeaking = false;
@@ -31,6 +32,7 @@ class MilkyController extends ChangeNotifier {
   }
 
   List<MilkyMessage> get messages => List.unmodifiable(_messages);
+  MilkyMode get mode => _mode;
   bool get isProcessing => _isProcessing;
   bool get isListening => _isListening;
   bool get isSpeaking => _isSpeaking;
@@ -38,20 +40,31 @@ class MilkyController extends ChangeNotifier {
   String get liveTranscript => _liveTranscript;
   String? get voiceError => _voiceError;
 
+  Future<void> setMode(MilkyMode newMode) async {
+    if (_mode == newMode) return;
+    _mode = newMode;
+    notifyListeners();
+    if (newMode == MilkyMode.tutorial) {
+      await sendMessage('Start tutorial mode');
+    } else if (newMode == MilkyMode.planning) {
+      await sendMessage('Organize my day');
+    }
+  }
+
   void _seedWelcomeMessage() {
     _messages.add(
       MilkyMessage(
         id: 'milky_welcome',
-        text: "Hi! I'm Milky, your WrindhaOS assistant. Type or tap the mic to manage tasks, habits, timetable, focus sessions, and more.",
+        text: "Hello! I'm Milky, your personal productivity assistant. I'll help you organize your day, manage responsibilities, build habits, and get the most out of WrindhaOS.",
         isUser: false,
         timestamp: DateTime.now(),
         intentId: MilkyIntentId.greeting,
         category: MilkyCategory.general,
         suggestionChips: const [
+          'Learn how to use WrindhaOS',
+          'Organize my productivity',
           "Show today's tasks",
-          'Create a task',
-          'Show my habits',
-          'Plan my day',
+          'Plan my week',
         ],
       ),
     );

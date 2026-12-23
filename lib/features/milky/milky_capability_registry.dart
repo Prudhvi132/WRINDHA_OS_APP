@@ -40,6 +40,136 @@ class MilkyCapabilityRegistry {
     ),
 
     // -------------------------------------------------------------------------
+    // Tutorial Mode (Priority 94)
+    // -------------------------------------------------------------------------
+    MilkyCapabilityDefinition(
+      moduleId: 'tutorial',
+      capabilityId: 'tutorial_progress',
+      intentId: MilkyIntentId.tutorialProgress,
+      category: MilkyCategory.general,
+      priority: 94,
+      triggerPatterns: [
+        RegExp(r'\b(tutorial progress|onboarding progress|resume tutorial)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'tutorial',
+      capabilityId: 'tutorial_module_guide',
+      intentId: MilkyIntentId.tutorialModuleGuide,
+      category: MilkyCategory.general,
+      priority: 93,
+      triggerPatterns: [
+        RegExp(r'\b(teach me|tutorial for|how do i use|guide me through)\s+(dashboard|to\s*do|tasks?|habits?|timetable|schedule|studies|subjects?|focus(\s+centre)?|goals?|finance|expenses?|journal|notes?|analytics|plans?|profile)\b'),
+        RegExp(r'\bhow do i create a (habit|task|goal)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'tutorial',
+      capabilityId: 'start_tutorial_mode',
+      intentId: MilkyIntentId.startTutorialMode,
+      category: MilkyCategory.general,
+      priority: 92,
+      triggerPatterns: [
+        RegExp(r'\b(learn how to use wrindhaos|start tutorial|tutorial mode|help me learn wrindhaos|onboard me)\b'),
+      ],
+    ),
+
+    // -------------------------------------------------------------------------
+    // Automatic Planning, Dynamic Rescheduling, Recovery & Reminders (Priority 87-91)
+    // -------------------------------------------------------------------------
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'auto_plan_week',
+      intentId: MilkyIntentId.autoPlanWeek,
+      category: MilkyCategory.productivity,
+      priority: 91,
+      triggerPatterns: [
+        RegExp(r'\b(plan my week|weekly plan|weekly schedule|organize my week)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'auto_plan_month',
+      intentId: MilkyIntentId.autoPlanMonth,
+      category: MilkyCategory.productivity,
+      priority: 91,
+      triggerPatterns: [
+        RegExp(r'\b(plan my month|monthly plan|monthly schedule|organize my month)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'dynamic_reschedule',
+      intentId: MilkyIntentId.dynamicReschedule,
+      category: MilkyCategory.productivity,
+      priority: 90,
+      triggerPatterns: [
+        RegExp(r'\b(woke up late|missed my (study|focus|work)|unexpected meeting|couldn.?t finish|have only \d+ hours?|reschedule my day|adjust my schedule)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'recover_missed_tasks',
+      intentId: MilkyIntentId.recoverMissedTasks,
+      category: MilkyCategory.productivity,
+      priority: 89,
+      triggerPatterns: [
+        RegExp(r'\b(missed tasks?|recover missed|missed task recovery|didn.?t finish|uncompleted tasks?)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'explain_task_priority',
+      intentId: MilkyIntentId.explainTaskPriority,
+      category: MilkyCategory.productivity,
+      priority: 89,
+      triggerPatterns: [
+        RegExp(r'\b(prioritize my tasks?|why is .* prioritized|task priority order|what is most important)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'planning',
+      capabilityId: 'goal_to_action',
+      intentId: MilkyIntentId.goalToAction,
+      category: MilkyCategory.productivity,
+      priority: 88,
+      requiredFeature: AppFeature.goals,
+      triggerPatterns: [
+        RegExp(r'\b(break down my goal|turn .* goal into|want to complete .* in \d+|goal to action)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'reminders',
+      capabilityId: 'configure_reminder_settings',
+      intentId: MilkyIntentId.configureReminderSettings,
+      category: MilkyCategory.productivity,
+      priority: 88,
+      triggerPatterns: [
+        RegExp(r'\b(quiet hours|disable reminders|enable reminders|turn (on|off) reminders|reminder settings?)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'reminders',
+      capabilityId: 'schedule_reminder',
+      intentId: MilkyIntentId.scheduleReminder,
+      category: MilkyCategory.productivity,
+      priority: 87,
+      triggerPatterns: [
+        RegExp(r'\b(set a reminder|schedule a reminder|remind me at \d)\b'),
+      ],
+    ),
+    MilkyCapabilityDefinition(
+      moduleId: 'insights',
+      capabilityId: 'show_recommendations',
+      intentId: MilkyIntentId.showRecommendations,
+      category: MilkyCategory.productivity,
+      priority: 87,
+      triggerPatterns: [
+        RegExp(r'\b(productivity recommendations?|how can i improve|improve my schedule|reset my preferences|my preferences)\b'),
+      ],
+    ),
+
+    // -------------------------------------------------------------------------
     // Focus Centre (Priority 90)
     // -------------------------------------------------------------------------
     MilkyCapabilityDefinition(
@@ -109,11 +239,11 @@ class MilkyCapabilityRegistry {
     MilkyCapabilityDefinition(
       moduleId: 'dashboard',
       capabilityId: 'daily_planning',
-      intentId: MilkyIntentId.dailyPlanning,
+      intentId: MilkyIntentId.autoPlanDay,
       category: MilkyCategory.productivity,
       priority: 85,
       triggerPatterns: [
-        RegExp(r'\b(help me plan my day|plan my day|organize my day|daily plan|what should i (do|focus on) (now|today))\b'),
+        RegExp(r'\b(help me plan my day|plan my day|organize my day|organize my productivity|automatic plan|daily plan|what should i (do|focus on) (now|today))\b'),
       ],
     ),
 
@@ -433,7 +563,7 @@ class MilkyCapabilityRegistry {
       priority: 69,
       requiredFeature: AppFeature.analytics,
       triggerPatterns: [
-        RegExp(r'\b(weekly productivity report|monthly productivity report|productivity report|analytics|consistent with|weakest productivity|compare this week|show my progress)\b'),
+        RegExp(r'\b(how productive was i|weekly productivity report|monthly productivity report|productivity report|analytics|consistent with|weakest productivity|compare this week|show my progress)\b'),
       ],
     ),
 

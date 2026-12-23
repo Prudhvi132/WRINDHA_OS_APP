@@ -182,6 +182,13 @@ class _MilkyChatScreenState extends State<MilkyChatScreen> with WidgetsBindingOb
       body: SafeArea(
         child: Column(
           children: [
+            _ModeSelectorBar(
+              currentMode: _controller.mode,
+              surfaceColor: surfaceColor,
+              borderColor: borderColor,
+              textPrimary: textPrimary,
+              onSelect: _controller.setMode,
+            ),
             if (_controller.isListening)
               _VoiceListeningBanner(
                 transcript: _controller.liveTranscript,
@@ -202,12 +209,26 @@ class _MilkyChatScreenState extends State<MilkyChatScreen> with WidgetsBindingOb
                     return _TypingIndicatorBubble(surfaceColor: surfaceColor, borderColor: borderColor);
                   }
                   final msg = messages[index];
-                  return _MessageBubble(
-                    message: msg,
-                    isDark: isDark,
-                    surfaceColor: surfaceColor,
-                    textPrimary: textPrimary,
-                    borderColor: borderColor,
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _MessageBubble(
+                        message: msg,
+                        isDark: isDark,
+                        surfaceColor: surfaceColor,
+                        textPrimary: textPrimary,
+                        borderColor: borderColor,
+                      ),
+                      if (msg.proposedPlan != null && msg.proposedPlan!.writableBlocks.isNotEmpty)
+                        _ProposedPlanCard(
+                          surfaceColor: surfaceColor,
+                          borderColor: borderColor,
+                          textPrimary: textPrimary,
+                          blockCount: msg.proposedPlan!.writableBlocks.length,
+                          onApprove: () => _submitText('Yes'),
+                          onCancel: () => _submitText('No'),
+                        ),
+                    ],
                   );
                 },
               ),
@@ -414,6 +435,112 @@ class _VoiceListeningBanner extends StatelessWidget {
             ),
           ),
           TextButton(onPressed: onStop, child: const Text('Stop')),
+        ],
+      ),
+    );
+  }
+}
+
+class _ModeSelectorBar extends StatelessWidget {
+  final MilkyMode currentMode;
+  final Color surfaceColor;
+  final Color borderColor;
+  final Color textPrimary;
+  final ValueChanged<MilkyMode> onSelect;
+
+  const _ModeSelectorBar({
+    required this.currentMode,
+    required this.surfaceColor,
+    required this.borderColor,
+    required this.textPrimary,
+    required this.onSelect,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: surfaceColor,
+        border: Border(bottom: BorderSide(color: borderColor)),
+      ),
+      child: Row(
+        children: [
+          _buildChip('Assistant', MilkyMode.assistant),
+          const SizedBox(width: 8),
+          _buildChip('Tutorial', MilkyMode.tutorial),
+          const SizedBox(width: 8),
+          _buildChip('Auto Plan', MilkyMode.planning),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildChip(String label, MilkyMode mode) {
+    final selected = currentMode == mode;
+    return Expanded(
+      child: ChoiceChip(
+        label: Center(
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: selected ? Colors.white : textPrimary,
+            ),
+          ),
+        ),
+        selected: selected,
+        selectedColor: AppTheme.primaryAccent,
+        backgroundColor: surfaceColor,
+        side: BorderSide(color: selected ? AppTheme.primaryAccent : borderColor),
+        onSelected: (_) => onSelect(mode),
+      ),
+    );
+  }
+}
+
+class _ProposedPlanCard extends StatelessWidget {
+  final Color surfaceColor;
+  final Color borderColor;
+  final Color textPrimary;
+  final int blockCount;
+  final VoidCallback onApprove;
+  final VoidCallback onCancel;
+
+  const _ProposedPlanCard({
+    required this.surfaceColor,
+    required this.borderColor,
+    required this.textPrimary,
+    required this.blockCount,
+    required this.onApprove,
+    required this.onCancel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: surfaceColor,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              'Save $blockCount focus block(s) to Timetable?',
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: textPrimary),
+            ),
+          ),
+          TextButton(onPressed: onCancel, child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryAccent, foregroundColor: Colors.white),
+            onPressed: onApprove,
+            child: const Text('Approve'),
+          ),
         ],
       ),
     );

@@ -6,8 +6,12 @@ import '../../models/models.dart';
 import 'milky_capability_registry.dart';
 import 'milky_models.dart';
 import 'milky_nlu.dart';
+import 'milky_planning_engine.dart';
+import 'milky_preferences.dart';
+import 'milky_reminder_and_insights.dart';
 import 'milky_screen_registry.dart';
 import 'milky_workspace.dart';
+import 'tutorial_mode_manager.dart';
 
 export 'milky_workspace.dart';
 
@@ -15,9 +19,20 @@ export 'milky_workspace.dart';
 /// Both typed text and recognized speech pass through [processInput].
 class MilkyRuleEngine {
   final MilkyWorkspace workspace;
+  final UserPreferenceManager preferenceManager;
+  final MilkyReminderService reminderService;
+  MilkyUserPreferences preferences;
+  MilkyProposedPlan? _pendingPlan;
   int _msgSeq = 0;
 
-  MilkyRuleEngine({required this.workspace});
+  MilkyRuleEngine({
+    required this.workspace,
+    UserPreferenceManager? preferenceManager,
+    MilkyReminderService? reminderService,
+    MilkyUserPreferences? initialPreferences,
+  })  : preferenceManager = preferenceManager ?? UserPreferenceManager(),
+        reminderService = reminderService ?? DeviceMilkyReminderService(),
+        preferences = initialPreferences ?? MilkyUserPreferences();
 
   Future<MilkyEngineResult> processInput(
     String rawInput, {
@@ -220,7 +235,84 @@ class MilkyRuleEngine {
       case MilkyIntentId.dashboardSummary:
         return _handleDashboardSummary(fromVoice: fromVoice, now: now);
       case MilkyIntentId.dailyPlanning:
-        return _handleDailyPlanning(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.autoPlanDay:
+        return _handleAutoPlanDay(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.autoPlanWeek:
+        return _result(
+          text: AutomaticPlanningEngine.buildWeeklyPlan(
+            now: now,
+            tasks: workspace.tasks,
+            habits: workspace.habits,
+            events: workspace.calendarEvents,
+            goals: workspace.careerNodes,
+            prefs: preferences,
+          ),
+          intentId: MilkyIntentId.autoPlanWeek,
+          category: MilkyCategory.productivity,
+          chips: const ['Plan my day', 'Plan my month'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.autoPlanMonth:
+        return _result(
+          text: AutomaticPlanningEngine.buildMonthlyPlan(
+            now: now,
+            tasks: workspace.tasks,
+            goals: workspace.careerNodes,
+          ),
+          intentId: MilkyIntentId.autoPlanMonth,
+          category: MilkyCategory.productivity,
+          chips: const ['Plan my week', 'Create a goal'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.dynamicReschedule:
+        return _handleDynamicReschedule(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.explainTaskPriority:
+        return _handleExplainTaskPriority(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.goalToAction:
+        return _startGoalToAction(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.recoverMissedTasks:
+        return _handleRecoverMissedTasks(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.scheduleReminder:
+        return _handleScheduleReminder(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.configureReminderSettings:
+        return _handleConfigureReminders(sanitized, normalized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.updateProductivityPreferences:
+      case MilkyIntentId.showRecommendations:
+        if (normalized.contains('reset')) {
+          preferences = MilkyUserPreferences();
+          return _result(
+            text: 'Your Milky productivity preferences have been reset to defaults.',
+            intentId: MilkyIntentId.updateProductivityPreferences,
+            category: MilkyCategory.productivity,
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+        return _result(
+          text: ProductivityRecommendationEngine.buildRecommendations(workspace, preferences, now: now),
+          intentId: MilkyIntentId.showRecommendations,
+          category: MilkyCategory.productivity,
+          chips: const ['Plan my day', 'Reset my preferences'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+
+      // Tutorial Mode
+      case MilkyIntentId.startTutorialMode:
+        return _startTutorialMode(fromVoice: fromVoice, now: now);
+      case MilkyIntentId.tutorialModuleGuide:
+        return _handleTutorialModuleGuide(sanitized, fromVoice: fromVoice, now: now);
+      case MilkyIntentId.tutorialProgress:
+        return _result(
+          text: TutorialModeManager.formatProgress(preferences),
+          intentId: MilkyIntentId.tutorialProgress,
+          category: MilkyCategory.general,
+          chips: const ['Teach me To-Do', 'Teach me Habits', 'Plan my day'],
+          fromVoice: fromVoice,
+          now: now,
+        );
 
       // To-Do
       case MilkyIntentId.createTask:
@@ -679,6 +771,56 @@ class MilkyRuleEngine {
           fromVoice: fromVoice,
           now: now,
         );
+      case MilkyIntentId.autoPlanDay:
+      case MilkyIntentId.dynamicReschedule:
+        final plan = _pendingPlan;
+        _pendingPlan = null;
+        if (plan == null || plan.writableBlocks.isEmpty) {
+          return _result(
+            text: 'No focus blocks needed to be added to your timetable.',
+            intentId: ctx.pendingIntent,
+            category: MilkyCategory.productivity,
+            fromVoice: fromVoice,
+            now: now,
+          );
+        }
+        for (final b in plan.writableBlocks) {
+          workspace.addCalendarEvent(
+            b.title,
+            'Scheduled by Milky Automatic Planning',
+            plan.date,
+            TimeOfDay(hour: b.start.hour, minute: b.start.minute),
+            TimeOfDay(hour: b.end.hour, minute: b.end.minute),
+            'Focus Session',
+            'Focus Session',
+          );
+        }
+        return _result(
+          text: 'Saved ${plan.writableBlocks.length} focus block(s) to your WrindhaOS timetable!',
+          intentId: ctx.pendingIntent,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my timetable', 'Open Focus Centre'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      case MilkyIntentId.goalToAction:
+        final title = ctx.slots['title'] ?? 'Goal';
+        final deadline = ctx.slots['dueDate'] ?? 'Next Month';
+        workspace.addCareerNode(
+          CareerRoadmapNode(id: 'g_${now.microsecondsSinceEpoch}', section: 'GOAL', title: title, description: 'Target: $deadline'),
+        );
+        workspace.addCareerNode(
+          CareerRoadmapNode(id: 'm_${now.microsecondsSinceEpoch}', section: 'LEARNING', title: 'Milestone 1: Foundations for $title'),
+        );
+        workspace.addTask('Study & plan: $title', 'Studies', 'Tomorrow', priority: 1);
+        return _result(
+          text: 'Created goal "$title", added Milestone 1, and scheduled your first action task for Tomorrow!',
+          intentId: MilkyIntentId.goalToAction,
+          category: MilkyCategory.productivity,
+          chips: const ['Show my goals', "Show today's tasks"],
+          fromVoice: fromVoice,
+          now: now,
+        );
       default:
         return _result(
           text: 'Confirmed.',
@@ -699,6 +841,50 @@ class MilkyRuleEngine {
   }) async {
     final slots = Map<String, String>.from(ctx.slots);
     final slot = ctx.awaitingSlot!;
+
+    if (ctx.pendingIntent == MilkyIntentId.startTutorialMode) {
+      if (slot == 'role') {
+        if (!normalized.contains('skip')) {
+          preferences.userRole = sanitized;
+        }
+        preferences.hasCompletedOnboarding = true;
+        final rec = TutorialModeManager.recommendForRole(sanitized);
+        return _result(
+          text: '$rec\n\nWhich module would you like to explore first?',
+          intentId: MilkyIntentId.startTutorialMode,
+          category: MilkyCategory.general,
+          chips: const ['Teach me To-Do', 'Teach me Habits', 'Teach me Focus Centre', 'Tutorial progress'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      }
+    }
+
+    if (ctx.pendingIntent == MilkyIntentId.goalToAction) {
+      if (slot == 'title') {
+        slots['title'] = MilkyNlu.capitalize(sanitized);
+        return _result(
+          text: 'What target deadline would you like for "${slots['title']}"?',
+          intentId: MilkyIntentId.goalToAction,
+          category: MilkyCategory.productivity,
+          nextContext: ctx.copyWith(slots: slots, awaitingSlot: 'dueDate', updatedAt: now),
+          chips: const ['Next Week', 'Cancel'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      } else if (slot == 'dueDate') {
+        slots['dueDate'] = MilkyNlu.extractDate(sanitized, now: now)?.label ?? MilkyNlu.capitalize(sanitized);
+        return _result(
+          text: 'I can create goal "${slots['title']}" (${slots['dueDate']}), add Milestone 1, and create your first action task for Tomorrow. Confirm?',
+          intentId: MilkyIntentId.goalToAction,
+          category: MilkyCategory.productivity,
+          nextContext: ctx.copyWith(slots: slots, clearAwaitingSlot: true, awaitingConfirmation: true, updatedAt: now),
+          chips: const ['Yes', 'No'],
+          fromVoice: fromVoice,
+          now: now,
+        );
+      }
+    }
 
     if (ctx.pendingIntent == MilkyIntentId.createTask) {
       if (slot == 'title') {
@@ -862,48 +1048,6 @@ class MilkyRuleEngine {
       intentId: MilkyIntentId.dashboardSummary,
       category: MilkyCategory.productivity,
       chips: const ["Show today's tasks", 'Show my habits', 'Plan my day'],
-      fromVoice: fromVoice,
-      now: now,
-    );
-  }
-
-  MilkyEngineResult _handleDailyPlanning({required bool fromVoice, required DateTime now}) {
-    final pendingTasks = workspace.tasks.where((t) => !t.isCompleted).toList()
-      ..sort((a, b) => a.priority.compareTo(b.priority));
-    final pendingHabits = workspace.habits.where((h) => h.status == 'active' && !h.isCompleted).toList();
-    final todayEvents = workspace.calendarEvents
-        .where((e) => e.startTime.year == now.year && e.startTime.month == now.month && e.startTime.day == now.day)
-        .toList()
-      ..sort((a, b) => a.startTime.compareTo(b.startTime));
-
-    if (pendingTasks.isEmpty && pendingHabits.isEmpty && todayEvents.isEmpty) {
-      return _result(
-        text: 'Your slate is clear today! Would you like to create a new task or start a Focus session?',
-        intentId: MilkyIntentId.dailyPlanning,
-        category: MilkyCategory.productivity,
-        chips: const ['Create a task', 'Open Focus Centre'],
-        fromVoice: fromVoice,
-        now: now,
-      );
-    }
-
-    final buffer = StringBuffer("Here is a practical plan from your WrindhaOS data:\n");
-    if (todayEvents.isNotEmpty) {
-      buffer.writeln('1. Next scheduled item: ${todayEvents.first.title} at ${DateFormat('h:mm a').format(todayEvents.first.startTime)}.');
-    }
-    if (pendingTasks.isNotEmpty) {
-      buffer.writeln('2. Top priority tasks: ${pendingTasks.take(3).map((t) => t.title).join(", ")}.');
-    }
-    if (pendingHabits.isNotEmpty) {
-      buffer.write('3. Pending habits: ${pendingHabits.take(2).map((h) => h.title).join(", ")}.');
-    }
-
-    return _result(
-      text: buffer.toString().trim(),
-      intentId: MilkyIntentId.dailyPlanning,
-      category: MilkyCategory.productivity,
-      nextContext: _followUpContext(MilkyIntentId.dailyPlanning, 'todo', pendingTasks.map((t) => t.id).toList(), now),
-      chips: const ['Open Focus Centre', "Show today's tasks"],
       fromVoice: fromVoice,
       now: now,
     );
@@ -1827,6 +1971,212 @@ class MilkyRuleEngine {
     );
   }
 
+  MilkyEngineResult _handleAutoPlanDay({required bool fromVoice, required DateTime now}) {
+    final plan = AutomaticPlanningEngine.buildDailyPlan(
+      date: now,
+      tasks: workspace.tasks,
+      habits: workspace.habits,
+      events: workspace.calendarEvents,
+      goals: workspace.careerNodes,
+      prefs: preferences,
+    );
+    _pendingPlan = plan;
+    return _result(
+      text: AutomaticPlanningEngine.formatDailyPlan(plan),
+      intentId: MilkyIntentId.autoPlanDay,
+      category: MilkyCategory.productivity,
+      proposedPlan: plan,
+      nextContext: MilkyContext(
+        pendingIntent: MilkyIntentId.autoPlanDay,
+        awaitingConfirmation: plan.writableBlocks.isNotEmpty,
+        updatedAt: now,
+      ),
+      chips: plan.writableBlocks.isNotEmpty ? const ['Yes', 'No'] : const ['Create a task', 'Open Focus Centre'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleDynamicReschedule(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    final hoursMatch = RegExp(r'(\d+)\s*hours?').firstMatch(normalized);
+    final maxMinutes = hoursMatch != null ? (int.tryParse(hoursMatch.group(1)!) ?? 2) * 60 : null;
+    final startFrom = now.add(const Duration(minutes: 10));
+    final plan = AutomaticPlanningEngine.buildDailyPlan(
+      date: now,
+      tasks: workspace.tasks,
+      habits: workspace.habits,
+      events: workspace.calendarEvents,
+      goals: workspace.careerNodes,
+      prefs: preferences,
+      startFrom: startFrom,
+      maxAvailableMinutes: maxMinutes,
+    );
+    _pendingPlan = plan;
+    return _result(
+      text: 'Adjusted your remaining day while preserving fixed commitments:\n${AutomaticPlanningEngine.formatDailyPlan(plan)}',
+      intentId: MilkyIntentId.dynamicReschedule,
+      category: MilkyCategory.productivity,
+      proposedPlan: plan,
+      nextContext: MilkyContext(
+        pendingIntent: MilkyIntentId.dynamicReschedule,
+        awaitingConfirmation: plan.writableBlocks.isNotEmpty,
+        updatedAt: now,
+      ),
+      chips: plan.writableBlocks.isNotEmpty ? const ['Yes', 'No'] : const ['Open Timetable'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleExplainTaskPriority({required bool fromVoice, required DateTime now}) {
+    final scored = TaskPrioritizationEngine.prioritize(workspace.tasks, workspace.careerNodes, now: now);
+    if (scored.isEmpty) {
+      return _result(
+        text: 'You have no pending tasks to prioritize right now.',
+        intentId: MilkyIntentId.explainTaskPriority,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    final lines = scored.take(5).map((s) => '• ${s.task.title} (Score ${s.score}: ${s.reason})').join('\n');
+    return _result(
+      text: 'Deterministic Task Priority Ranking:\n$lines',
+      intentId: MilkyIntentId.explainTaskPriority,
+      category: MilkyCategory.productivity,
+      chips: const ['Plan my day'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startGoalToAction(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final title = MilkyNlu.extractTitle(sanitized);
+    if (title == null || title.isEmpty) {
+      return _result(
+        text: 'Tell me the goal you want to break down into milestones and daily actions.',
+        intentId: MilkyIntentId.goalToAction,
+        category: MilkyCategory.productivity,
+        nextContext: MilkyContext(pendingIntent: MilkyIntentId.goalToAction, awaitingSlot: 'title', updatedAt: now),
+        chips: const ['Cancel'],
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'What target deadline would you like for "$title"?',
+      intentId: MilkyIntentId.goalToAction,
+      category: MilkyCategory.productivity,
+      nextContext: MilkyContext(pendingIntent: MilkyIntentId.goalToAction, slots: {'title': title}, awaitingSlot: 'dueDate', updatedAt: now),
+      chips: const ['Next Week', 'Cancel'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleRecoverMissedTasks({required bool fromVoice, required DateTime now}) {
+    final missed = MissedTaskRecoveryEngine.findMissedTasks(workspace.tasks, now: now);
+    return _result(
+      text: MissedTaskRecoveryEngine.formatRecoveryPrompt(missed),
+      intentId: MilkyIntentId.recoverMissedTasks,
+      category: MilkyCategory.productivity,
+      chips: missed.isEmpty
+          ? const ['Plan my day']
+          : const ['Reschedule overdue tasks', "Show today's tasks"],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  Future<MilkyEngineResult> _handleScheduleReminder(String sanitized, {required bool fromVoice, required DateTime now}) async {
+    final title = MilkyNlu.extractTitle(sanitized) ?? 'WrindhaOS Task Reminder';
+    final scheduled = now.add(const Duration(hours: 1));
+    final res = await reminderService.scheduleReminder(
+      MilkyReminderRequest(
+        id: scheduled.millisecondsSinceEpoch % 100000,
+        type: 'task',
+        title: title,
+        body: 'Scheduled by Milky',
+        scheduledAt: scheduled,
+      ),
+      preferences,
+    );
+    return _result(
+      text: res.message,
+      intentId: MilkyIntentId.scheduleReminder,
+      category: MilkyCategory.productivity,
+      isError: !res.scheduled,
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleConfigureReminders(String sanitized, String normalized, {required bool fromVoice, required DateTime now}) {
+    if (normalized.contains('disable') || normalized.contains('turn off')) {
+      preferences.remindersEnabled = false;
+      return _result(
+        text: 'Milky reminders are now disabled.',
+        intentId: MilkyIntentId.configureReminderSettings,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    if (normalized.contains('enable') || normalized.contains('turn on')) {
+      preferences.remindersEnabled = true;
+      return _result(
+        text: 'Milky reminders are now enabled (quiet hours ${preferences.quietHoursStart}:00–${preferences.quietHoursEnd}:00).',
+        intentId: MilkyIntentId.configureReminderSettings,
+        category: MilkyCategory.productivity,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    return _result(
+      text: 'Reminder Settings: ${preferences.remindersEnabled ? "Enabled" : "Disabled"} | Quiet Hours: ${preferences.quietHoursStart}:00–${preferences.quietHoursEnd}:00 | Active types: ${preferences.enabledReminderTypes.join(", ")}.',
+      intentId: MilkyIntentId.configureReminderSettings,
+      category: MilkyCategory.productivity,
+      chips: const ['Disable reminders', 'Enable reminders'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _startTutorialMode({required bool fromVoice, required DateTime now}) {
+    return _result(
+      text: '${TutorialModeManager.buildWelcomePrompt()}\n\nTo tailor WrindhaOS for you: are you a student, working professional, entrepreneur, or managing multiple responsibilities? (You can also say "Skip".)',
+      intentId: MilkyIntentId.startTutorialMode,
+      category: MilkyCategory.general,
+      nextContext: MilkyContext(pendingIntent: MilkyIntentId.startTutorialMode, awaitingSlot: 'role', updatedAt: now),
+      chips: const ['Student', 'Working Professional', 'Entrepreneur', 'Skip'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
+  MilkyEngineResult _handleTutorialModuleGuide(String sanitized, {required bool fromVoice, required DateTime now}) {
+    final mod = TutorialModeManager.findModule(sanitized);
+    if (mod == null) {
+      return _result(
+        text: TutorialModeManager.formatProgress(preferences),
+        intentId: MilkyIntentId.tutorialProgress,
+        category: MilkyCategory.general,
+        fromVoice: fromVoice,
+        now: now,
+      );
+    }
+    preferences.tutorialProgress[mod.id] = 'completed';
+    return _result(
+      text: TutorialModeManager.formatModuleGuide(mod),
+      intentId: MilkyIntentId.tutorialModuleGuide,
+      category: MilkyCategory.general,
+      navigationTarget: mod.navigationTarget,
+      chips: const ['Tutorial progress', 'Teach me Habits', 'Plan my day'],
+      fromVoice: fromVoice,
+      now: now,
+    );
+  }
+
   MilkyEngineResult _result({
     required String text,
     String? spokenText,
@@ -1835,6 +2185,7 @@ class MilkyRuleEngine {
     MilkyContext? nextContext,
     List<String> chips = const [],
     MilkyNavigationTarget? navigationTarget,
+    MilkyProposedPlan? proposedPlan,
     bool isError = false,
     required bool fromVoice,
     required DateTime now,
@@ -1851,6 +2202,7 @@ class MilkyRuleEngine {
         category: category,
         suggestionChips: chips,
         navigationTarget: navigationTarget,
+        proposedPlan: proposedPlan,
         isError: isError,
         fromVoice: fromVoice,
       ),
